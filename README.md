@@ -9,22 +9,46 @@ maker (high-mix, low-volume tools, long-lead single-source parts):
    the build schedule. For each tool build it gives the chance all parts are on hand, which
    parts will block it, and how much revenue could slip past quarter-end.
 
-All data is **synthetic** but shaped like a real ERP, so the code maps directly onto SAP or Oracle
-tables. Dollar figures are illustrative.
+The `local/` version runs on **synthetic** data shaped like a real ERP. The `dbx/` version runs
+the same method on **real SAP ECC tables** in Databricks. Dollar figures are illustrative.
+
+## Repository layout
 
 ```
+local/                      runs anywhere (laptop, Colab) on synthetic data
+  run_all.py                entry point: runs steps 1-5
+  requirements.txt
+  pipeline/                 the method itself (also reused by the Databricks notebook)
+    config.py               settings (dates, horizon, buffers, number of simulation runs)
+    generate_data.py        step 1: synthetic ERP data + hidden ground truth
+    features.py             step 2: point-in-time feature snapshots
+    train_po_model.py       step 3: PO delivery models, baselines, calibration, scoring
+    clear_to_build.py       step 4: Monte Carlo clear-to-build, expedite list, backtest
+    report.py               step 5: writes outputs/results.md
+  outputs/results.md        latest results
+dbx/                        Databricks
+  sap_ecc_databricks.py     notebook: SAP ECC (rd_ecc) -> model -> simulation -> Delta tables + MLflow
+docs/
+  PO_Delivery_Risk_Overview.pptx   9-slide overview deck
+```
+
+## Run locally (or in Colab)
+
+```
+cd local
 python -m pip install -r requirements.txt
-python run_all.py          # about 2 minutes; writes outputs/results.md
+python run_all.py          # about 2 minutes; writes local/outputs/results.md
 ```
 
-| File | Step |
-|---|---|
-| `pipeline/config.py` | All settings (dates, horizon, buffers, number of simulation runs) |
-| `pipeline/generate_data.py` | Step 1: synthetic ERP data + hidden ground truth |
-| `pipeline/features.py` | Step 2: point-in-time feature snapshots |
-| `pipeline/train_po_model.py` | Step 3: PO delivery models, baselines, calibration, scoring |
-| `pipeline/clear_to_build.py` | Step 4: Monte Carlo clear-to-build, expedite list, backtest |
-| `pipeline/report.py` | Step 5: `outputs/results.md` |
+## Run on Databricks with SAP ECC data
+
+1. Add this repo as a Databricks **Git folder** (keep the whole repo: the notebook imports `local/pipeline/`).
+2. Open `dbx/sap_ecc_databricks.py`, attach a cluster (Databricks Runtime ML 14.3 LTS or newer).
+3. Set the widgets (`sap_schema` = `rd_ecc`, `output_schema`, `plants`, ...) and **Run all**.
+
+It reads EKKO, EKPO, EKET, EKES, EKBE, CDHDR, CDPOS, LFA1, MARA, MARC, MARD, MBEW, EINA, EINE,
+EORD, AUFK, AFKO, AFPO and RESB, and writes `po_risk_scores`, `build_risk`, `expedite_list` and
+`po_model_metrics` as Delta tables.
 
 ---
 

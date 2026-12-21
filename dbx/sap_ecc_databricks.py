@@ -3,21 +3,21 @@
 # MAGIC # PO delivery risk + clear-to-build on SAP ECC (Databricks)
 # MAGIC
 # MAGIC This notebook runs the same method as `run_all.py`, but on **real SAP ECC tables** instead of
-# MAGIC synthetic data. It reuses the code in `pipeline/` unchanged:
+# MAGIC synthetic data. It reuses the code in `local/pipeline/` unchanged:
 # MAGIC
 # MAGIC | Step | What happens | Code |
 # MAGIC |---|---|---|
 # MAGIC | 1 | Read SAP tables from the `rd_ecc` schema with Spark | this notebook |
 # MAGIC | 2 | Rebuild PO schedule lines, date-change history, receipts, builds, requirements, stock | this notebook |
-# MAGIC | 3 | Weekly point-in-time snapshots | `pipeline/features.py` |
-# MAGIC | 4 | Late-risk + P10/P50/P90 models, time-based test, conformal calibration | `pipeline/train_po_model.py` |
-# MAGIC | 5 | Monte Carlo clear-to-build + revenue at risk | `pipeline/clear_to_build.py` |
+# MAGIC | 3 | Weekly point-in-time snapshots | `local/pipeline/features.py` |
+# MAGIC | 4 | Late-risk + P10/P50/P90 models, time-based test, conformal calibration | `local/pipeline/train_po_model.py` |
+# MAGIC | 5 | Monte Carlo clear-to-build + revenue at risk | `local/pipeline/clear_to_build.py` |
 # MAGIC | 6 | Save results as Delta tables + MLflow run | this notebook |
 # MAGIC
 # MAGIC **SAP tables used** (ECC standard names): EKKO, EKPO, EKET, EKES, EKBE, CDHDR, CDPOS, LFA1, MARA,
 # MAGIC MARC, MARD, MBEW, EINA, EINE, EORD, AUFK, AFKO, AFPO, RESB.
 # MAGIC
-# MAGIC **How to run:** put this repo in a Databricks Git folder, open this notebook from the repo root,
+# MAGIC **How to run:** put the whole repo in a Databricks Git folder, open `dbx/sap_ecc_databricks.py`,
 # MAGIC attach a cluster (Databricks Runtime ML 14.3 LTS or newer recommended), set the widgets at
 # MAGIC the top, then **Run all**.
 
@@ -77,9 +77,9 @@ WORK_DIR = Path("/tmp/po_delivery_risk")                     # driver-local scra
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 spark.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
 
-# Reuse the repo's pipeline code (this notebook sits at the repo root, next to run_all.py)
-REPO_ROOT = Path(os.getcwd())
-sys.path.insert(0, str(REPO_ROOT / "pipeline"))
+# Reuse the repo's pipeline code: this notebook is in dbx/, the code is in local/pipeline/
+REPO_ROOT = Path(os.getcwd()).parent
+sys.path.insert(0, str(REPO_ROOT / "local" / "pipeline"))
 import config                       # noqa: E402
 import features                     # noqa: E402
 import train_po_model as tpm        # noqa: E402
