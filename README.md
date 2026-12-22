@@ -30,6 +30,8 @@ local/                      runs anywhere (laptop, Colab) on synthetic data
   outputs/results.md        latest results
 dbx/                        Databricks
   sap_ecc_databricks.py     notebook: SAP ECC (rd_ecc) -> model -> simulation -> Delta tables + MLflow
+  sap_ecc_databricks_standalone.py   same notebook in ONE file: paste it into any notebook (generated)
+  build_standalone.py       rebuilds the standalone file after a code change
   sap_ecc_extract.sql       SQL only: the same SAP data as clean views, without the model
 docs/
   PO_Delivery_Risk_Overview.pptx   9-slide overview deck
@@ -47,8 +49,10 @@ python -m pytest tests -q  # a few seconds
 ## Run on Databricks with SAP ECC data
 
 1. Add this repo as a Databricks **Git folder** (keep the whole repo: the notebook imports `local/pipeline/`).
-2. Open `dbx/sap_ecc_databricks.py`, attach a cluster (single user, Databricks Runtime ML 15.4 LTS or newer).
-3. Set the widgets (`sap_schema` = `rd_ecc`, `output_schema`, `plants`, ...) and **Run all**.
+2. Open `dbx/sap_ecc_databricks.py`, attach a cluster (serverless, or single user with Databricks Runtime ML 15.4 LTS or newer).
+3. Set the widgets (`sap_schema` = `prd.rd_ecc`, `output_schema`, `plants`, ...) and **Run all**.
+
+Without a Git folder: paste all of `dbx/sap_ecc_databricks_standalone.py` into one notebook cell and run it.
 
 It reads EKKO, EKPO, EKET, EKES, EKBE, CDHDR, CDPOS, LFA1, MARA, MARC, MARD, MBEW, EINA, EINE,
 EORD, AUFK, AFKO, AFPO and RESB, plus T001K, T001 and TCURX for currencies if available. It writes

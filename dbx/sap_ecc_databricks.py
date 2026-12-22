@@ -18,7 +18,7 @@
 # MAGIC MARC, MARD, MBEW, EINA, EINE, EORD, AUFK, AFKO, AFPO, RESB. Optional: T001K, T001, TCURX (currency).
 # MAGIC
 # MAGIC **How to run:** put the whole repo in a Databricks Git folder, open `dbx/sap_ecc_databricks.py`,
-# MAGIC attach a single-user cluster (Databricks Runtime ML 15.4 LTS or newer), set the widgets at
+# MAGIC attach serverless compute or a single-user cluster (Runtime ML 15.4 LTS or newer), set the widgets at
 # MAGIC the top, then **Run all**.
 # MAGIC
 # MAGIC **Past as-of dates:** the PO model can be replayed for any past date, because SAP keeps dated
@@ -28,11 +28,17 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install -q "lightgbm>=4.3"
+# Install only what this compute is missing (no restart needed, also works on serverless)
+import importlib.util
+import subprocess
+import sys
 
-# COMMAND ----------
-
-dbutils.library.restartPython()
+NEEDED = {"lightgbm": "lightgbm>=4.3", "sklearn": "scikit-learn", "scipy": "scipy", "joblib": "joblib"}
+missing = [pkg for module, pkg in NEEDED.items() if importlib.util.find_spec(module) is None]
+if missing:
+    print("installing", missing)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
+    importlib.invalidate_caches()
 
 # COMMAND ----------
 
@@ -42,8 +48,8 @@ dbutils.library.restartPython()
 # COMMAND ----------
 
 dbutils.widgets.text("catalog", "", "Unity Catalog catalog (blank = default)")
-dbutils.widgets.text("sap_schema", "rd_ecc", "SAP ECC schema")
-dbutils.widgets.text("output_schema", "", "Write results to schema (blank = don't write)")
+dbutils.widgets.text("sap_schema", "prd.rd_ecc", "SAP ECC schema (or catalog.schema)")
+dbutils.widgets.text("output_schema", "", "Write results to schema or catalog.schema (blank = don't write)")
 dbutils.widgets.text("sap_client", "", "SAP client MANDT (blank = no filter)")
 dbutils.widgets.text("plants", "", "Plants WERKS, comma-separated (blank = all)")
 dbutils.widgets.text("as_of_date", "", "As-of date YYYY-MM-DD (blank = today)")
@@ -66,7 +72,7 @@ import pandas as pd
 from pyspark.sql import functions as F, types as T
 
 CATALOG = dbutils.widgets.get("catalog").strip()
-SAP_SCHEMA = dbutils.widgets.get("sap_schema").strip() or "rd_ecc"
+SAP_SCHEMA = dbutils.widgets.get("sap_schema").strip() or "prd.rd_ecc"
 OUTPUT_SCHEMA = dbutils.widgets.get("output_schema").strip()
 SAP_CLIENT = dbutils.widgets.get("sap_client").strip()
 PLANTS = [p.strip() for p in dbutils.widgets.get("plants").split(",") if p.strip()]
@@ -88,13 +94,22 @@ FX = {"USD": 1.0, **{k.strip().upper(): float(v) for k, v in
 DEAD_PO_DAYS = int(dbutils.widgets.get("dead_po_days") or 180)
 HIST_START = AS_OF - pd.DateOffset(years=LOOKBACK_YEARS)
 
-SRC = f"{CATALOG}.{SAP_SCHEMA}" if CATALOG else SAP_SCHEMA
-OUT = (f"{CATALOG}.{OUTPUT_SCHEMA}" if CATALOG else OUTPUT_SCHEMA) if OUTPUT_SCHEMA else ""
-spark.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
 
+
+def full_name(schema):     # "schema" -> "catalog.schema" when a catalog is set
+    return f"{CATALOG}.{schema}" if CATALOG and schema and "." not in schema else schema
+
+
+SRC, OUT = full_name(SAP_SCHEMA), full_name(OUTPUT_SCHEMA)
+
+# <pipeline-code>
 # Reuse the repo's pipeline code: this notebook is in dbx/, the code is in local/pipeline/
-REPO_ROOT = Path(os.getcwd()).parent
-sys.path.insert(0, str(REPO_ROOT / "local" / "pipeline"))
+PIPELINE = Path(os.getcwd()).parent / "local" / "pipeline"
+if not PIPELINE.exists():
+    raise FileNotFoundError("local/pipeline not found. Open this notebook inside the Git folder, or use "
+                            "dbx/sap_ecc_databricks_standalone.py, which can be pasted on its own.")
+sys.path.insert(0, str(PIPELINE))
+# </pipeline-code>
 import config                       # noqa: E402
 import features                     # noqa: E402
 import train_po_model as tpm        # noqa: E402
