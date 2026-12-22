@@ -33,7 +33,7 @@ import importlib.util
 import subprocess
 import sys
 
-NEEDED = {"lightgbm": "lightgbm>=4.3", "sklearn": "scikit-learn", "scipy": "scipy", "joblib": "joblib"}
+NEEDED = {"lightgbm": "lightgbm>=4.7", "sklearn": "scikit-learn", "scipy": "scipy", "joblib": "joblib"}
 missing = [pkg for module, pkg in NEEDED.items() if importlib.util.find_spec(module) is None]
 if missing:
     print("installing", missing)
@@ -56,6 +56,7 @@ dbutils.widgets.text("as_of_date", "", "As-of date YYYY-MM-DD (blank = today)")
 dbutils.widgets.text("lookback_years", "3", "Years of PO history to use")
 dbutils.widgets.text("horizon_weeks", "12", "Clear-to-build horizon (weeks)")
 dbutils.widgets.text("n_sims", "2000", "Monte Carlo runs")
+dbutils.widgets.text("max_training_rows", "1500000", "Snapshot rows to keep (lower = less memory)")
 dbutils.widgets.text("simulate_builds", "auto", "Clear-to-build: auto (only if as-of is current) / yes / no")
 dbutils.widgets.text("fx_to_usd", "", "Currency rates to USD, e.g. EUR:1.08,JPY:0.0067")
 dbutils.widgets.text("dead_po_days", "180", "Ignore PO lines never received this many days after due")
@@ -91,6 +92,8 @@ if SIM_MODE not in {"auto", "yes", "no"}:
 SIMULATE = SIM_MODE == "yes" or (SIM_MODE == "auto" and (RUN_DAY - AS_OF).days <= 1)
 FX = {"USD": 1.0, **{k.strip().upper(): float(v) for k, v in
                      (x.split(":") for x in dbutils.widgets.get("fx_to_usd").split(",") if x.strip())}}
+MAX_ROWS = int(dbutils.widgets.get("max_training_rows") or 1_500_000)
+MAX_PO_LINES = 3_000_000                      # stop with a clear message instead of running out of memory
 DEAD_PO_DAYS = int(dbutils.widgets.get("dead_po_days") or 180)
 HIST_START = AS_OF - pd.DateOffset(years=LOOKBACK_YEARS)
 
@@ -197,7 +200,20 @@ eket = (sap("EKET", ["ebeln", "ebelp", "etenr", "eindt", "slfdt?", "menge"],
             dates=["eindt", "slfdt"], numbers=["menge"])
         .filter(F.col("menge") > 0))
 # Older POs matter only while they are still open: they are supply, even beyond the lookback
-po_items = ekko.join(ekpo, "ebeln").filter((F.col("aedat") >= hist_start) | blank("elikz"))
+po_all_items = ekko.join(ekpo, "ebeln")
+old_items = po_all_items.filter((F.col("aedat") < hist_start) & blank("elikz")).select("ebeln", "ebelp")
+ekbe_gr = (sap("EKBE", ["ebeln", "ebelp", "vgabe", "budat", "menge", "shkzg"], dates=["budat"], numbers=["menge"])
+           .filter(F.col("vgabe") == "1"))
+net_gr = (ekbe_gr.join(old_items, ["ebeln", "ebelp"], "left_semi").groupBy("ebeln", "ebelp")
+          .agg(F.sum(F.when(F.col("shkzg") == "H", -F.col("menge")).otherwise(F.col("menge"))).alias("net")))
+old_open = (eket.join(old_items, ["ebeln", "ebelp"], "left_semi").groupBy("ebeln", "ebelp")
+            .agg(F.sum("menge").alias("ordered"), F.max("eindt").alias("due"))
+            .join(net_gr, ["ebeln", "ebelp"], "left")
+            .filter((F.coalesce("net", F.lit(0.0)) < F.col("ordered") * 0.999)
+                    & (F.col("due") >= F.lit((AS_OF - pd.Timedelta(days=DEAD_PO_DAYS + 365)).date())))
+            .select("ebeln", "ebelp"))
+po_items = (po_all_items.filter(F.col("aedat") >= hist_start)
+            .unionByName(po_all_items.filter(F.col("aedat") < hist_start).join(old_open, ["ebeln", "ebelp"], "left_semi")))
 lines_sp = po_items.join(eket, ["ebeln", "ebelp"])
 
 # Supplier confirmations (AB = order acknowledgement, LA = shipping notification / inbound delivery)
@@ -207,10 +223,8 @@ ekes_sp = (sap("EKES", ["ebeln", "ebelp", "etens", "ebtyp", "eindt", "menge", "e
            .join(po_items.select("ebeln", "ebelp"), ["ebeln", "ebelp"], "left_semi"))
 
 # Goods receipts (PO history, transaction type 1 = goods receipt)
-ekbe_sp = (sap("EKBE", ["ebeln", "ebelp", "vgabe", "budat", "menge", "shkzg"],
-               dates=["budat"], numbers=["menge"])
-           .filter(F.col("vgabe") == "1")
-           .join(po_items.select("ebeln", "ebelp"), ["ebeln", "ebelp"], "left_semi"))
+ekbe_sp = (ekbe_gr.join(po_items.select("ebeln", "ebelp"), ["ebeln", "ebelp"], "left_semi")
+           .groupBy("ebeln", "ebelp", "budat", "shkzg").agg(F.sum("menge").alias("menge")))
 
 # Change documents for delivery dates (EKET-EINDT requested date, EKES-EINDT confirmed date)
 cdhdr = (sap("CDHDR", ["objectclas", "objectid", "changenr", "udate"], dates=["udate"])
@@ -227,44 +241,86 @@ changes_sp = (cdpos.join(cdhdr, ["objectclas", "objectid", "changenr"])
                       "tabname", "udate", "changenr", "value_new", "value_old")
               .join(po_items.select("ebeln", "ebelp"), ["ebeln", "ebelp"], "left_semi"))
 
-# --- Master data --------------------------------------------------------------------------
-lfa1 = sap("LFA1", ["lifnr", "land1"])
-mara = sap("MARA", ["matnr", "matkl", "ersda"], dates=["ersda"])
-marc = plant_filter(sap("MARC", ["matnr", "werks", "plifz", "beskz"], numbers=["plifz"]))
-mard = plant_filter(sap("MARD", ["matnr", "werks", "labst"], numbers=["labst"]))
-mbew = sap("MBEW", ["matnr", "bwkey", "vprsv", "verpr", "stprs", "peinh"],
-           numbers=["verpr", "stprs", "peinh"])
-eina = sap("EINA", ["infnr", "matnr", "lifnr", "loekz"]).filter(blank("loekz")).drop("loekz")
-eine = sap("EINE", ["infnr", "ekorg", "werks", "aplfz"], numbers=["aplfz"])
-eord = plant_filter(sap("EORD", ["matnr", "werks", "lifnr", "flifn", "vdatu", "bdatu"],
-                        dates=["vdatu", "bdatu"]))
-
-# --- Production orders (builds) and their component requirements ------------------------------
+# --- Production orders (builds) and their open component requirements, planning window only ----------
 aufk = plant_filter(sap("AUFK", ["aufnr", "autyp", "werks", "loekz"])
                     .filter((F.col("autyp") == "10") & blank("loekz")))
-afko = sap("AFKO", ["aufnr", "gstrp"], dates=["gstrp"])
+kit_lead = pd.Timedelta(days=config.KITTING_LEAD_DAYS)
+afko = (sap("AFKO", ["aufnr", "gstrp"], dates=["gstrp"])
+        .filter(F.col("gstrp").between(F.lit((AS_OF - pd.Timedelta(days=60) + kit_lead).date()),
+                                       F.lit((AS_OF + pd.Timedelta(weeks=HORIZON_WEEKS) + kit_lead).date()))))
 afpo = sap("AFPO", ["aufnr", "matnr", "psmng", "elikz"], numbers=["psmng"]).filter(blank("elikz"))
-resb = (sap("RESB", ["aufnr", "matnr", "werks", "bdter", "bdmng", "enmng", "xloek", "kzear",
-                     "dumps?", "schgt?"], dates=["bdter"], numbers=["bdmng", "enmng"])
-        .filter(blank("xloek") & blank("kzear") & blank("dumps") & blank("schgt") & ~blank("aufnr")))
+orders_sp = (aufk.join(afko, "aufnr").join(afpo, "aufnr")
+             .select("aufnr", "werks", "gstrp", F.col("matnr").alias("tool_matnr"), "psmng"))
+resb = (sap("RESB", ["aufnr", "matnr", "werks", "bdmng", "enmng", "xloek", "kzear",
+                     "dumps?", "schgt?"], numbers=["bdmng", "enmng"])
+        .filter(blank("xloek") & blank("kzear") & blank("dumps") & blank("schgt") & ~blank("aufnr") & ~blank("matnr"))
+        .withColumn("qty", F.col("bdmng") - F.coalesce("enmng", F.lit(0.0))).filter(F.col("qty") > 0)
+        .join(orders_sp.select("aufnr"), "aufnr", "left_semi")
+        .groupBy("aufnr", "matnr", "werks").agg(F.sum("qty").alias("qty")))
+
+# --- Master data, only for materials and vendors that appear above ------------------------------
+bought = po_items.select("matnr").distinct()
+parts_used = (bought.unionByName(resb.select("matnr")).distinct()) if SIMULATE else bought
+po_vendors = po_items.select("lifnr").distinct()
+lfa1 = sap("LFA1", ["lifnr", "land1"]).join(po_vendors, "lifnr", "left_semi")
+mara = sap("MARA", ["matnr", "matkl", "ersda"], dates=["ersda"]).join(parts_used, "matnr", "left_semi")
+marc = (plant_filter(sap("MARC", ["matnr", "werks", "plifz", "beskz"], numbers=["plifz"]))
+        .join(parts_used, "matnr", "left_semi"))
+eina = (sap("EINA", ["infnr", "matnr", "lifnr", "loekz"]).filter(blank("loekz")).drop("loekz")
+        .join(bought, "matnr", "left_semi"))
+eine = sap("EINE", ["infnr", "ekorg", "werks", "aplfz"], numbers=["aplfz"])
+if PLANTS:
+    eine = eine.filter(blank("werks") | F.col("werks").isin(PLANTS))
+# Only needed for the build simulation
+mard = plant_filter(sap("MARD", ["matnr", "werks", "labst"], numbers=["labst"])).join(
+    resb.select("matnr").distinct(), "matnr", "left_semi")
+mbew = sap("MBEW", ["matnr", "bwkey", "vprsv", "verpr", "stprs", "peinh"], numbers=["verpr", "stprs", "peinh"]).join(
+    orders_sp.select(F.col("tool_matnr").alias("matnr")).distinct(), "matnr", "left_semi")
+eord = plant_filter(sap("EORD", ["matnr", "werks", "lifnr", "flifn", "vdatu", "bdatu"], dates=["vdatu", "bdatu"])).join(
+    resb.select("matnr").distinct(), "matnr", "left_semi")
 
 # COMMAND ----------
 
-# Bring the (filtered) data to the driver as pandas
-to_pd = lambda df: df.toPandas()  # noqa: E731
-lines = to_pd(lines_sp)
-if lines.empty:
+# Bring the (filtered) data to the driver as pandas. Each table is reported, so a problem is easy to place.
+import time
+
+
+def to_pd(df):
+    return df.toPandas()
+
+
+def load(name, df):
+    print(f"loading {name:<22}", end=" ", flush=True)
+    start = time.time()
+    pdf = to_pd(df)
+    print(f"{len(pdf):>10,} rows {pdf.memory_usage(deep=True).sum() / 1e6:>7,.0f} MB {time.time() - start:>5.0f} s", flush=True)
+    return pdf
+
+
+def load_if_simulating(name, df):
+    return load(name, df) if SIMULATE else pd.DataFrame(columns=df.columns)
+
+
+n_lines = lines_sp.count()
+print(f"PO schedule lines to load: {n_lines:,}")
+if n_lines == 0:
     raise ValueError("No purchase orders found: check sap_schema, sap_client, plants and lookback_years.")
-ekes = to_pd(ekes_sp)
-ekbe = to_pd(ekbe_sp)
-cd = to_pd(changes_sp)
-vendors = to_pd(lfa1)
-mat = to_pd(mara)
-plant_mat = to_pd(marc)
-stock = to_pd(mard.groupBy("matnr", "werks").agg(F.sum("labst").alias("labst")))
-info = to_pd(eina.join(eine, "infnr"))
-source_list = to_pd(eord)
-valuation = to_pd(mbew)
+if n_lines > MAX_PO_LINES:
+    raise ValueError(f"{n_lines:,} PO lines is too much for one notebook: choose fewer plants or lookback_years.")
+lines = load("PO lines", lines_sp)
+ekes = load("confirmations", ekes_sp)
+ekbe = load("goods receipts", ekbe_sp)
+cd = load("date changes", changes_sp)
+vendors = load("vendors", lfa1)
+mat = load("materials", mara)
+plant_mat = load("material/plant", marc)
+info = load("info records", eina.join(eine, "infnr"))
+stock = load_if_simulating("stock", mard.groupBy("matnr", "werks").agg(F.sum("labst").alias("labst")))
+source_list = load_if_simulating("source list", eord)
+valuation = load_if_simulating("tool prices", mbew)
+orders = load_if_simulating("production orders", orders_sp)
+reqs = load_if_simulating("requirements", resb)
+
 currency_of_plant = {}
 try:   # valuation area -> company code -> currency (MBEW prices are in this currency)
     currency_of_plant = dict(to_pd(sap("T001K", ["bwkey", "bukrs"]).join(sap("T001", ["bukrs", "waers"]), "bukrs")
@@ -276,18 +332,12 @@ try:   # SAP stores currencies without 2 decimals (e.g. JPY, KRW) shifted: TCURX
 except Exception as exc:
     print(f"NOTE: TCURX not readable ({type(exc).__name__}): assuming 0 decimals for JPY and KRW.")
     decimals = {"JPY": 0, "KRW": 0}
-orders = to_pd(aufk.join(afko, "aufnr").join(afpo, "aufnr")
-               .select("aufnr", "werks", "gstrp", F.col("matnr").alias("tool_matnr"), "psmng"))
-reqs = to_pd(resb.join(aufk.select("aufnr"), "aufnr", "left_semi"))
 
-for df in (lines, ekes, ekbe, cd, mat, orders, reqs, source_list):
+for df in (lines, ekes, ekbe, cd, mat, orders, source_list):
     for c in df.columns:
-        if c in {"aedat", "eindt", "slfdt", "erdat", "budat", "udate", "ersda", "gstrp", "bdter",
+        if c in {"aedat", "eindt", "slfdt", "erdat", "budat", "udate", "ersda", "gstrp",
                  "vdatu", "bdatu"}:
             df[c] = pd.to_datetime(df[c])
-print(f"PO schedule lines: {len(lines):,} | confirmations: {len(ekes):,} | GR rows: {len(ekbe):,} | "
-      f"date changes: {len(cd):,} | production orders: {len(orders):,} | requirements: {len(reqs):,}")
-
 # COMMAND ----------
 
 # MAGIC %md
@@ -411,6 +461,7 @@ print(f"dropped: {cancelled.sum():,} closed without receipt, {dead.sum():,} dead
 lines = lines[~(too_old | cancelled | dead)].copy()
 if lines.empty:
     raise ValueError("No usable PO lines left after filtering: check the as-of date and the goods receipts.")
+del ekbe, gr, rec, target, ekes, ekes_cd, cd, conf, conf_events, req_events, ev      # free memory
 
 print(f"lines kept: {len(lines):,} | received: {lines.received_date.notna().mean():.0%} | "
       f"date changes: {len(changes):,} | acknowledged: {lines.ack_date.notna().mean():.0%}")
@@ -474,7 +525,7 @@ n_vendors = np.where(np.isnan(n_vendors), lines.matnr.map(lines.groupby("matnr")
 lines["single_source"] = (n_vendors <= 1).astype(int)
 lines["region"] = lines.lifnr.map(vendors.drop_duplicates("lifnr").set_index("lifnr").land1).fillna("NA")
 lines["hist_slip"] = (lines.received_date - lines.original_promise).dt.days
-lines = lines.dropna(subset=["original_promise", "created_date"])
+lines = lines.dropna(subset=["original_promise", "created_date"]).reset_index(drop=True)
 
 PO_COLS = ["po_line_id", "build_id", "part_id", "supplier_id", "qty", "need_date", "created_date",
            "original_promise", "ack_date", "received_date", "quoted_lead_days", "unit_cost",
@@ -503,7 +554,11 @@ display(erp.head(20))
 
 first_snapshot = max(HIST_START, erp.created_date.min()) + pd.Timedelta(days=90)
 dates = pd.date_range(end=AS_OF, start=AS_OF - pd.Timedelta(weeks=(AS_OF - first_snapshot).days // 7), freq="7D")
-snaps = features.build_snapshots(erp, erp_changes, dates)
+open_weeks = ((erp.received_date.fillna(AS_OF) - erp.created_date.clip(lower=first_snapshot)).dt.days.clip(lower=0) / 7).sum()
+keep = min(1.0, MAX_ROWS / max(open_weeks, 1))
+print(f"about {open_weeks:,.0f} snapshot rows; keeping {keep:.0%} of the PO lines for training "
+      "(features still use all lines; every open line is scored)")
+snaps = features.build_snapshots(erp, erp_changes, dates, keep_share=keep, compact=True)
 
 test_start, test_end = tpm.test_window(AS_OF)
 train, test = tpm.time_split(snaps, test_start, test_end, AS_OF)
@@ -588,7 +643,6 @@ else:
     purchased = set(plant_mat.part_id[(plant_mat.beskz == "F") |
                                       ((plant_mat.beskz == "X") & plant_mat.part_id.isin(erp.part_id))])
     reqs["part_id"] = reqs.matnr + "|" + reqs.werks
-    reqs["qty"] = (reqs.bdmng - reqs.enmng).clip(lower=0)
     demand = (reqs[reqs.aufnr.isin(horizon.build_id) & (reqs.qty > 0) & reqs.part_id.isin(purchased)]
               .groupby(["aufnr", "part_id"], as_index=False).qty.sum().rename(columns={"aufnr": "build_id"}))
     demand = demand.merge(horizon[["build_id", "kit_date"]], on="build_id")
@@ -638,7 +692,11 @@ else:
           f"({(supply.kind == 'open PO').sum():,} open POs, {(supply.kind != 'open PO').sum():,} not yet ordered)")
 
     rng = np.random.default_rng(config.SEED)
-    arrivals = ctb.sample_arrivals(supply, erp, resid, AS_OF, rng, N_SIMS)
+    cells = len(supply) + len(demand)
+    sims = int(min(N_SIMS, max(200, 60_000_000 // max(cells, 1))))       # stay within driver memory
+    if sims < N_SIMS:
+        print(f"{cells:,} supply and requirement rows: using {sims} simulation runs instead of {N_SIMS}")
+    arrivals = ctb.sample_arrivals(supply, erp, resid, AS_OF, rng, sims)
     on_hand_demand = on_hand.reindex(demand.part_id.unique()).fillna(0)
     demand_sorted, ready = ctb.allocate(demand, supply, on_hand_demand, arrivals)
     parts_info = pd.DataFrame({"part_id": demand.part_id.unique()})

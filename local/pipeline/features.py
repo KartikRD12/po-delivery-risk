@@ -166,10 +166,23 @@ def snapshot(po, ch, asof, backlog_history):
     return s
 
 
-def build_snapshots(po, ch, dates):
+MODEL_COLUMNS = ["po_line_id", "build_id", "part_id", "supplier_id", "qty", "open_qty", "need_date", "received_date",
+                 "snapshot_date", "confirmed_date_asof", "slip_vs_confirmed", "is_late"]
+
+
+def build_snapshots(po, ch, dates, keep_share=1.0, compact=False):
+    """One block of rows per date. For large data: keep_share < 1 keeps a fixed random share of the PO
+    lines (features are still computed from all lines, and the last date stays complete), and compact
+    drops columns the model does not need and stores numbers as 32-bit."""
     backlog_history, frames = [], []
     for d in dates:
-        frames.append(snapshot(po, ch, d, backlog_history))
+        s = snapshot(po, ch, d, backlog_history)
+        if keep_share < 1 and d != dates[-1]:
+            s = s[pd.util.hash_pandas_object(s.po_line_id, index=False).to_numpy() % 10_000 < keep_share * 10_000]
+        if compact:
+            s = s[[c for c in s.columns if c in MODEL_COLUMNS or c in FEATURES]]
+            s = s.astype({c: "float32" for c in NUMERIC_FEATURES})
+        frames.append(s)
     snaps = pd.concat(frames, ignore_index=True)
     for c in CATEGORICAL_FEATURES:
         snaps[c] = snaps[c].astype("category")
