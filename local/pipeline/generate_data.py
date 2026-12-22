@@ -215,6 +215,7 @@ def main():
     erp_po.to_csv(DATA_DIR / "erp_po_lines.csv", index=False)
     erp_changes.to_csv(DATA_DIR / "erp_po_changes.csv", index=False)
     po.to_csv(DATA_DIR / "truth_po_lines.csv", index=False)
+    changes.to_csv(DATA_DIR / "truth_po_changes.csv", index=False)
     suppliers.to_csv(DATA_DIR / "truth_suppliers.csv", index=False)
 
     print(f"[1] suppliers={len(suppliers)} parts={len(parts)} builds={len(builds)} "

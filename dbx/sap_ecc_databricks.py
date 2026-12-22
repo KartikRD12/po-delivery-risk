@@ -2,7 +2,7 @@
 # MAGIC %md
 # MAGIC # PO delivery risk + clear-to-build on SAP ECC (Databricks)
 # MAGIC
-# MAGIC This notebook runs the same method as `run_all.py`, but on **real SAP ECC tables** instead of
+# MAGIC This notebook runs the same method as `local/run_all.py`, but on **real SAP ECC tables** instead of
 # MAGIC synthetic data. It reuses the code in `local/pipeline/` unchanged:
 # MAGIC
 # MAGIC | Step | What happens | Code |
@@ -15,15 +15,20 @@
 # MAGIC | 6 | Save results as Delta tables + MLflow run | this notebook |
 # MAGIC
 # MAGIC **SAP tables used** (ECC standard names): EKKO, EKPO, EKET, EKES, EKBE, CDHDR, CDPOS, LFA1, MARA,
-# MAGIC MARC, MARD, MBEW, EINA, EINE, EORD, AUFK, AFKO, AFPO, RESB.
+# MAGIC MARC, MARD, MBEW, EINA, EINE, EORD, AUFK, AFKO, AFPO, RESB. Optional: T001K, T001, TCURX (currency).
 # MAGIC
 # MAGIC **How to run:** put the whole repo in a Databricks Git folder, open `dbx/sap_ecc_databricks.py`,
-# MAGIC attach a cluster (Databricks Runtime ML 14.3 LTS or newer recommended), set the widgets at
+# MAGIC attach a single-user cluster (Databricks Runtime ML 15.4 LTS or newer), set the widgets at
 # MAGIC the top, then **Run all**.
+# MAGIC
+# MAGIC **Past as-of dates:** the PO model can be replayed for any past date, because SAP keeps dated
+# MAGIC history for POs. The clear-to-build part cannot: stock, requirements and production orders only
+# MAGIC show today's state. It is skipped for past dates unless `simulate_builds` = `yes`, which is only
+# MAGIC right when the `rd_ecc` tables are themselves a copy from that date.
 
 # COMMAND ----------
 
-# MAGIC %pip install -q lightgbm
+# MAGIC %pip install -q "lightgbm>=4.3"
 
 # COMMAND ----------
 
@@ -45,6 +50,9 @@ dbutils.widgets.text("as_of_date", "", "As-of date YYYY-MM-DD (blank = today)")
 dbutils.widgets.text("lookback_years", "3", "Years of PO history to use")
 dbutils.widgets.text("horizon_weeks", "12", "Clear-to-build horizon (weeks)")
 dbutils.widgets.text("n_sims", "2000", "Monte Carlo runs")
+dbutils.widgets.text("simulate_builds", "auto", "Clear-to-build: auto (only if as-of is current) / yes / no")
+dbutils.widgets.text("fx_to_usd", "", "Currency rates to USD, e.g. EUR:1.08,JPY:0.0067")
+dbutils.widgets.text("dead_po_days", "180", "Ignore PO lines never received this many days after due")
 
 # COMMAND ----------
 
@@ -67,14 +75,21 @@ HORIZON_WEEKS = int(dbutils.widgets.get("horizon_weeks") or 12)
 N_SIMS = int(dbutils.widgets.get("n_sims") or 2000)
 
 as_of_text = dbutils.widgets.get("as_of_date").strip()
-AS_OF = pd.Timestamp(as_of_text) if as_of_text else pd.Timestamp.today().normalize()
-AS_OF = AS_OF - pd.Timedelta(days=AS_OF.weekday())          # snap to Monday (snapshot day)
+RUN_DAY = pd.Timestamp.today().normalize()
+AS_OF = pd.Timestamp(as_of_text) if as_of_text else RUN_DAY   # weekly snapshots count back from here
+if AS_OF > RUN_DAY:
+    raise ValueError("as_of_date is in the future.")
+SIM_MODE = dbutils.widgets.get("simulate_builds").strip().lower() or "auto"
+if SIM_MODE not in {"auto", "yes", "no"}:
+    raise ValueError("simulate_builds must be auto, yes or no.")
+SIMULATE = SIM_MODE == "yes" or (SIM_MODE == "auto" and (RUN_DAY - AS_OF).days <= 1)
+FX = {"USD": 1.0, **{k.strip().upper(): float(v) for k, v in
+                     (x.split(":") for x in dbutils.widgets.get("fx_to_usd").split(",") if x.strip())}}
+DEAD_PO_DAYS = int(dbutils.widgets.get("dead_po_days") or 180)
 HIST_START = AS_OF - pd.DateOffset(years=LOOKBACK_YEARS)
 
 SRC = f"{CATALOG}.{SAP_SCHEMA}" if CATALOG else SAP_SCHEMA
 OUT = (f"{CATALOG}.{OUTPUT_SCHEMA}" if CATALOG else OUTPUT_SCHEMA) if OUTPUT_SCHEMA else ""
-WORK_DIR = Path("/tmp/po_delivery_risk")                     # driver-local scratch files
-WORK_DIR.mkdir(parents=True, exist_ok=True)
 spark.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
 
 # Reuse the repo's pipeline code: this notebook is in dbx/, the code is in local/pipeline/
@@ -85,16 +100,8 @@ import features                     # noqa: E402
 import train_po_model as tpm        # noqa: E402
 import clear_to_build as ctb        # noqa: E402
 
-# Lunar New Year dates for any history window (the synthetic demo only listed 2023-2026)
-features.LUNAR_NEW_YEAR = pd.to_datetime([
-    "2015-02-19", "2016-02-08", "2017-01-28", "2018-02-16", "2019-02-05", "2020-01-25",
-    "2021-02-12", "2022-02-01", "2023-01-22", "2024-02-10", "2025-01-29", "2026-02-17",
-    "2027-02-06", "2028-01-26", "2029-02-13", "2030-02-03"])
-# Point the simulation module at real-data settings (module globals, no file edits)
-ctb.TODAY, ctb.DATA_DIR, ctb.N_SIMS = AS_OF, WORK_DIR, N_SIMS
-
 print(f"SAP source: {SRC} | as-of {AS_OF.date()} | history from {HIST_START.date()} | "
-      f"plants: {PLANTS or 'all'} | output: {OUT or '(not written)'}")
+      f"plants: {PLANTS or 'all'} | output: {OUT or '(not written)'} | clear-to-build: {SIMULATE}")
 
 # COMMAND ----------
 
@@ -142,6 +149,9 @@ def sap(table, cols, dates=(), numbers=()):
         else:  # 'YYYYMMDD' text; '00000000' and junk become null
             df = df.withColumn(c, F.to_date(F.expr(
                 f"try_to_timestamp(trim(cast(`{c}` as string)), 'yyyyMMdd')")))
+        # pandas cannot hold 31.12.9999 ("valid forever"); very early dates are placeholders
+        df = df.withColumn(c, F.when(F.col(c) > "2200-12-31", F.to_date(F.lit("2200-12-31")))
+                           .when(F.col(c) >= "1900-01-02", F.col(c)))
     for c in numbers:
         df = df.withColumn(c, F.col(c).cast("double"))
     return df
@@ -156,17 +166,22 @@ def plant_filter(df, col="werks"):
 hist_start = F.lit(HIST_START.date())
 
 # --- Purchasing documents ---------------------------------------------------------------
-ekko = (sap("EKKO", ["ebeln", "bstyp", "loekz", "lifnr", "ekorg", "aedat"], dates=["aedat"])
-        .filter((F.col("bstyp") == "F") & blank("loekz") & (F.col("aedat") >= hist_start))
-        .drop("bstyp", "loekz"))
+ekko = (sap("EKKO", ["ebeln", "bstyp", "loekz", "lifnr", "reswk?", "ekorg", "aedat", "waers"],
+            dates=["aedat"])
+        .filter((F.col("bstyp") == "F") & blank("loekz"))
+        # stock transfer orders have no vendor: use the supplying plant instead
+        .withColumn("lifnr", F.when(blank("lifnr"), F.concat(F.lit("PLANT-"), F.col("reswk"))).otherwise(F.col("lifnr")))
+        .drop("bstyp", "loekz", "reswk"))
 ekpo = plant_filter(
     sap("EKPO", ["ebeln", "ebelp", "loekz", "matnr", "werks", "matkl", "netpr", "peinh",
-                 "plifz?", "elikz"], numbers=["netpr", "peinh", "plifz"])
-    .filter(blank("loekz") & ~blank("matnr")).drop("loekz"))
+                 "plifz?", "elikz", "retpo?", "umrez", "umren"],
+        numbers=["netpr", "peinh", "plifz", "umrez", "umren"])
+    .filter(blank("loekz") & ~blank("matnr") & blank("retpo")).drop("loekz", "retpo"))   # no returns
 eket = (sap("EKET", ["ebeln", "ebelp", "etenr", "eindt", "slfdt?", "menge"],
             dates=["eindt", "slfdt"], numbers=["menge"])
         .filter(F.col("menge") > 0))
-po_items = ekko.join(ekpo, "ebeln")
+# Older POs matter only while they are still open: they are supply, even beyond the lookback
+po_items = ekko.join(ekpo, "ebeln").filter((F.col("aedat") >= hist_start) | blank("elikz"))
 lines_sp = po_items.join(eket, ["ebeln", "ebelp"])
 
 # Supplier confirmations (AB = order acknowledgement, LA = shipping notification / inbound delivery)
@@ -222,6 +237,8 @@ resb = (sap("RESB", ["aufnr", "matnr", "werks", "bdter", "bdmng", "enmng", "xloe
 # Bring the (filtered) data to the driver as pandas
 to_pd = lambda df: df.toPandas()  # noqa: E731
 lines = to_pd(lines_sp)
+if lines.empty:
+    raise ValueError("No purchase orders found: check sap_schema, sap_client, plants and lookback_years.")
 ekes = to_pd(ekes_sp)
 ekbe = to_pd(ekbe_sp)
 cd = to_pd(changes_sp)
@@ -232,6 +249,17 @@ stock = to_pd(mard.groupBy("matnr", "werks").agg(F.sum("labst").alias("labst")))
 info = to_pd(eina.join(eine, "infnr"))
 source_list = to_pd(eord)
 valuation = to_pd(mbew)
+currency_of_plant = {}
+try:   # valuation area -> company code -> currency (MBEW prices are in this currency)
+    currency_of_plant = dict(to_pd(sap("T001K", ["bwkey", "bukrs"]).join(sap("T001", ["bukrs", "waers"]), "bukrs")
+                                   .select("bwkey", "waers")).itertuples(index=False))
+except Exception as exc:
+    print(f"NOTE: T001K/T001 not readable ({type(exc).__name__}): plant valuation prices assumed to be in USD.")
+try:   # SAP stores currencies without 2 decimals (e.g. JPY, KRW) shifted: TCURX holds the exception list
+    decimals = dict(to_pd(sap("TCURX", ["currkey", "currdec"], numbers=["currdec"])).itertuples(index=False))
+except Exception as exc:
+    print(f"NOTE: TCURX not readable ({type(exc).__name__}): assuming 0 decimals for JPY and KRW.")
+    decimals = {"JPY": 0, "KRW": 0}
 orders = to_pd(aufk.join(afko, "aufnr").join(afpo, "aufnr")
                .select("aufnr", "werks", "gstrp", F.col("matnr").alias("tool_matnr"), "psmng"))
 reqs = to_pd(resb.join(aufk.select("aufnr"), "aufnr", "left_semi"))
@@ -257,7 +285,11 @@ print(f"PO schedule lines: {len(lines):,} | confirmations: {len(ekes):,} | GR ro
 # MAGIC   Every change becomes a row in the change table the snapshots replay.
 # MAGIC * **Receipt date:** goods receipts (EKBE) are matched to schedule lines first-in-first-out by
 # MAGIC   quantity; a line counts as received when cumulative GR quantity covers it.
-# MAGIC   Items closed with "delivery completed" (ELIKZ) take their last GR date.
+# MAGIC   Reversed receipts do not count. Items closed with "delivery completed" (ELIKZ) take their last
+# MAGIC   GR date. What is still to come on a partly received line is kept as its open quantity.
+# MAGIC * **Units:** order quantities are converted to the base unit (EKPO-UMREZ/UMREN), the unit of stock
+# MAGIC   and requirements.
+# MAGIC * **Dead lines:** never received `dead_po_days` after their due date = treated as cancelled.
 
 # COMMAND ----------
 
@@ -268,6 +300,8 @@ def sap_date_text(s):
 
 lines["item"] = lines.ebeln + "-" + lines.ebelp
 lines["po_line_id"] = lines.item + "-" + lines.etenr
+to_base = (lines.umrez / lines.umren).where((lines.umrez > 0) & (lines.umren > 0), 1.0)
+lines["to_base"] = to_base
 lines = lines.sort_values(["item", "etenr"]).reset_index(drop=True)
 lines["cum_end"] = lines.groupby("item").menge.cumsum()
 
@@ -333,20 +367,34 @@ lines["original_promise"] = lines.po_line_id.map(first_expected).fillna(lines.or
 # Acknowledgement date = first order acknowledgement (AB) on the line
 lines["ack_date"] = lines.po_line_id.map(conf[conf.ebtyp == "AB"].groupby("po_line_id").erdat.min())
 
-# Receipts: FIFO by quantity, reversals (SHKZG = H) subtract
+# Receipts: FIFO by quantity, reversals (SHKZG = H) subtract. A line is received on the first day
+# from which net receipts cover it for good, so a receipt that was later reversed does not count.
 ekbe["item"] = ekbe.ebeln + "-" + ekbe.ebelp
-gr = ekbe[ekbe.item.isin(lines.item)].sort_values(["item", "budat"]).copy()
+gr = ekbe[ekbe.item.isin(lines.item) & (ekbe.budat <= AS_OF)].copy()
 gr["signed"] = np.where(gr.shkzg == "H", -gr.menge, gr.menge)
+gr = gr.groupby(["item", "budat"], as_index=False).signed.sum().sort_values(["item", "budat"])
 gr["cum"] = gr.groupby("item").signed.cumsum()
-gr["cum_max"] = gr.groupby("item").cum.cummax()
-left = lines[["po_line_id", "item", "cum_end"]].assign(target=lambda d: d.cum_end * 0.999)
-rec = pd.merge_asof(left.sort_values("target"), gr[["item", "cum_max", "budat"]].sort_values(["cum_max", "budat"]),
-                    left_on="target", right_on="cum_max", by="item", direction="forward")
-lines["received_date"] = lines.po_line_id.map(rec.set_index("po_line_id").budat)
+gr["lasting"] = gr[::-1].groupby("item").cum.cummin()[::-1]
+target = lines[["po_line_id", "item", "cum_end"]].assign(target=lambda d: d.cum_end * 0.999)
+rec = pd.merge_asof(target.sort_values("target"), gr[["item", "lasting", "budat"]].sort_values(["lasting", "budat"]),
+                    left_on="target", right_on="lasting", by="item", direction="forward")
+# With equal quantities the earliest date counts
+rec["budat"] = pd.MultiIndex.from_frame(rec[["item", "lasting"]]).map(gr.groupby(["item", "lasting"]).budat.min())
+lines["received_date"] = pd.to_datetime(lines.po_line_id.map(rec.set_index("po_line_id").budat))
+net = gr.groupby("item").signed.sum()
+lines["open_qty"] = (lines.cum_end - lines.item.map(net).fillna(0)).clip(lower=0).clip(upper=lines.menge)
 closed = lines.elikz.fillna("").str.strip() != ""
-last_gr = gr.groupby("item").budat.max()
+last_gr = gr[gr.signed > 0].groupby("item").budat.max()[lambda d: d.index.isin(net.index[net > 0])]
 lines.loc[closed & lines.received_date.isna(), "received_date"] = lines.item.map(last_gr)
-lines = lines[~(closed & lines.received_date.isna())]          # closed without any receipt = cancelled
+latest_due = lines.po_line_id.map(ev.groupby("po_line_id").expected.last()).fillna(lines.original_promise)
+unreceived = lines.received_date.isna()
+too_old = (lines.aedat < HIST_START) & ~unreceived                 # only read to find old open POs
+cancelled = closed & unreceived
+dead = unreceived & ~closed & (latest_due < AS_OF - pd.Timedelta(days=DEAD_PO_DAYS))
+print(f"dropped: {cancelled.sum():,} closed without receipt, {dead.sum():,} dead (overdue > {DEAD_PO_DAYS} days)")
+lines = lines[~(too_old | cancelled | dead)].copy()
+if lines.empty:
+    raise ValueError("No usable PO lines left after filtering: check the as-of date and the goods receipts.")
 
 print(f"lines kept: {len(lines):,} | received: {lines.received_date.notna().mean():.0%} | "
       f"date changes: {len(changes):,} | acknowledged: {lines.ack_date.notna().mean():.0%}")
@@ -362,21 +410,41 @@ lines["part_id"] = lines.matnr + "|" + lines.werks
 lines["supplier_id"] = lines.lifnr
 lines["created_date"] = lines.aedat
 lines["need_date"] = lines.original_promise
-lines["qty"] = lines.menge
+lines["qty"] = lines.menge * lines.to_base            # base unit, like stock and requirements
+lines["open_qty"] = lines.open_qty * lines.to_base
 lines["build_id"] = ""
 
 # Quoted lead time: info record (EINE-APLFZ) > PO item (EKPO-PLIFZ) > plant (MARC-PLIFZ) > actual quote
-info_lt = (info.assign(werks=info.werks.fillna(""))
-           .sort_values("werks", ascending=False)             # plant-specific record first
-           .drop_duplicates(["matnr", "lifnr", "ekorg"]).set_index(["matnr", "lifnr", "ekorg"]).aplfz)
-lt = pd.Series(info_lt.reindex(list(zip(lines.matnr, lines.lifnr, lines.ekorg))).to_numpy(), index=lines.index)
+info["werks"] = info.werks.fillna("")
+info_lt = info[info.aplfz > 0].drop_duplicates(["matnr", "lifnr", "ekorg", "werks"]).set_index(
+    ["matnr", "lifnr", "ekorg", "werks"]).aplfz
+
+
+def info_lead(plants):     # record for this plant first, then the plant-independent one
+    keys = pd.MultiIndex.from_arrays([lines.matnr, lines.lifnr, lines.ekorg, plants])
+    return pd.Series(info_lt.reindex(keys).to_numpy(), index=lines.index)
+
+
+lt = info_lead(lines.werks).fillna(info_lead(pd.Series("", index=lines.index)))
 lt = lt.where(lt > 0, lines.plifz)
 marc_lt = plant_mat.set_index(["matnr", "werks"]).plifz
 lt = lt.where(lt > 0, pd.Series(marc_lt.reindex(list(zip(lines.matnr, lines.werks))).to_numpy(), index=lines.index))
 lt = lt.where(lt > 0, (lines.original_promise - lines.created_date).dt.days)
 lines["quoted_lead_days"] = lt.fillna(30).clip(lower=1)
 
-lines["unit_cost"] = lines.netpr / lines.peinh.where(lines.peinh > 0, 1)
+
+
+def usd_factor(currency):
+    """Amount as stored in SAP -> USD. Unknown currencies become NaN and are reported."""
+    cur = currency.fillna("").str.strip().str.upper()
+    missing = sorted(set(cur) - set(FX))
+    if missing:
+        print(f"WARNING: no rate in fx_to_usd for {missing}: those amounts are left out.")
+    return cur.map(FX) * cur.map(lambda c: 10.0 ** (2 - decimals.get(c, 2)))
+
+
+lines["unit_cost"] = (lines.netpr / lines.peinh.where(lines.peinh > 0, 1) / lines.to_base
+                      * usd_factor(lines.waers))
 lines["log_unit_cost"] = np.log1p(lines.unit_cost.clip(lower=0))
 lines["commodity"] = lines.matkl.fillna("NONE")
 top_groups = lines.commodity.value_counts().index[:60]
@@ -395,7 +463,7 @@ lines = lines.dropna(subset=["original_promise", "created_date"])
 PO_COLS = ["po_line_id", "build_id", "part_id", "supplier_id", "qty", "need_date", "created_date",
            "original_promise", "ack_date", "received_date", "quoted_lead_days", "unit_cost",
            "log_unit_cost", "complexity", "is_new_part", "single_source", "region", "commodity",
-           "hist_slip"]
+           "hist_slip", "open_qty"]
 po_all = lines[PO_COLS].reset_index(drop=True)
 
 # ERP view on AS_OF: hide anything that happened later (matters when AS_OF is in the past)
@@ -412,48 +480,45 @@ display(erp.head(20))
 # MAGIC %md
 # MAGIC ## 4. Snapshots and PO delivery model
 # MAGIC
-# MAGIC Time-based validation: the test window is the 13 weeks that end `LABEL_MATURITY_DAYS` before
-# MAGIC the as-of date (so test labels are known). Training uses only snapshots that are at least
-# MAGIC `LABEL_MATURITY_DAYS` older than the test window.
+# MAGIC Time-based validation: the main test is the most recent quarter whose outcomes are known, and it is
+# MAGIC repeated on up to 4 earlier quarters. Training only uses what was known when each test starts.
 
 # COMMAND ----------
 
-maturity = pd.Timedelta(days=config.LABEL_MATURITY_DAYS)
-first_snapshot = max(HIST_START + pd.Timedelta(days=90), erp.created_date.min() + pd.Timedelta(days=90))
-dates = pd.date_range(first_snapshot, AS_OF, freq="W-MON")
+first_snapshot = max(HIST_START, erp.created_date.min()) + pd.Timedelta(days=90)
+dates = pd.date_range(end=AS_OF, start=AS_OF - pd.Timedelta(weeks=(AS_OF - first_snapshot).days // 7), freq="7D")
 snaps = features.build_snapshots(erp, erp_changes, dates)
-labeled = snaps[snaps.slip_vs_confirmed.notna()]
 
-test_end = AS_OF - maturity
-test_start = test_end - pd.Timedelta(weeks=13)
-train_cutoff = test_start - pd.Timedelta(days=1)
-train = labeled[(labeled.snapshot_date <= train_cutoff - maturity) & (labeled.received_date <= train_cutoff)]
-test = labeled[(labeled.snapshot_date >= test_start) & (labeled.snapshot_date <= test_end)]
-print(f"snapshots: {len(dates)} weeks, {len(snaps):,} rows | train {len(train):,} | test {len(test):,}")
+test_start, test_end = tpm.test_window(AS_OF)
+train, test = tpm.time_split(snaps, test_start, test_end, AS_OF)
+print(f"snapshots: {len(dates)} weeks, {len(snaps):,} rows | train {len(train):,} | "
+      f"test {len(test):,} ({test_start.date()} to {test_end.date()})")
+if train.empty or test.empty or test.is_late.nunique() < 2:
+    raise ValueError("Not enough PO history before the as-of date: increase lookback_years or widen plants.")
 if len(train) < 5_000 or len(test) < 1_000:
     print("WARNING: little data for a reliable test - widen lookback_years or the plant list.")
 
 models = tpm.fit_models(train)
-widen, _ = tpm.conformal_widening(train)
+widen, _ = tpm.heldout_errors(snaps, test_start, windows=1)
 metrics, coverage, calib, importance = tpm.evaluate(train, test, models, widen)
 print(f"P10-P90 coverage on test: {coverage:.1%} (target 80%)")
 display(metrics)
+rolling = tpm.rolling_po_backtest(snaps, AS_OF)
+display(rolling)
 display(calib.reset_index().astype({"bucket": str}))
 display(importance.rename("share").reset_index().rename(columns={"index": "feature"}))
 
 # COMMAND ----------
 
 # Final model on all mature history, then score every line open on AS_OF
-final_train = labeled[labeled.snapshot_date <= AS_OF - maturity]
-final = tpm.fit_models(final_train)
-final_widen, resid = tpm.conformal_widening(final_train)
-resid.to_csv(WORK_DIR / "calibration_residuals.csv", index=False)   # used by the simulation
+final = tpm.fit_models(tpm.mature(snaps, AS_OF))
+final_widen, resid = tpm.heldout_errors(snaps, AS_OF)          # errors are reused by the simulation
 
 open_now = snaps[snaps.snapshot_date == AS_OF].copy()
 scored = pd.concat([open_now, tpm.predict(final, open_now, final_widen)], axis=1)
 scored["predicted_arrival_p50"] = scored.confirmed_date_asof + pd.to_timedelta(scored.slip_p50.round(), unit="D")
 scored["top_reasons"] = tpm.top_reasons(final["late"], open_now)
-SCORE_COLS = ["po_line_id", "part_id", "supplier_id", "region", "commodity", "qty", "need_date",
+SCORE_COLS = ["po_line_id", "part_id", "supplier_id", "region", "commodity", "qty", "open_qty", "need_date",
               "confirmed_date_asof", "days_to_confirmed_due", "p_late", "slip_p10", "slip_p50",
               "slip_p90", "predicted_arrival_p50", "top_reasons"]
 scored = scored[SCORE_COLS].sort_values("p_late", ascending=False).reset_index(drop=True)
@@ -471,111 +536,118 @@ display(scored.head(25))
 # MAGIC   date (AFKO-GSTRP) minus the kitting lead time. Builds already past their kit date are kept
 # MAGIC   (they compete for parts first) and flagged.
 # MAGIC * **Demand:** open component requirements of those orders (RESB, required minus withdrawn),
-# MAGIC   purchased parts only (MARC-BESKZ = F).
-# MAGIC * **Supply:** unrestricted stock (MARD-LABST) first, then open PO lines in expected-date order.
+# MAGIC   purchased parts only (MARC-BESKZ = F, or X = both when the part has been bought before).
+# MAGIC * **Supply:** unrestricted stock (MARD-LABST) first, then the open quantity of PO lines in expected-date order.
 # MAGIC   Any shortfall becomes a "not yet ordered" line from the source-list vendor (EORD), arriving no
 # MAGIC   earlier than as-of date + quoted lead time.
-# MAGIC * **Tool value:** valuation price of the order's material (MBEW) x order quantity.
+# MAGIC * **Tool value:** valuation price of the order's material (MBEW) x order quantity, in USD. This is
+# MAGIC   **cost, not selling price**: replace it with the sales order value (VBAP) for true revenue at risk.
 
 # COMMAND ----------
 
-KIT = pd.Timedelta(days=config.KITTING_LEAD_DAYS)
-BUFFER = pd.Timedelta(days=config.PLANNING_BUFFER_DAYS)
+build_risk = expedite = None
+if not SIMULATE:
+    print("Clear-to-build skipped: stock and requirements in SAP only show today's state (see simulate_builds).")
+else:
+    KIT = pd.Timedelta(days=config.KITTING_LEAD_DAYS)
+    BUFFER = pd.Timedelta(days=config.PLANNING_BUFFER_DAYS)
 
-val = valuation.drop_duplicates(["matnr", "bwkey"]).set_index(["matnr", "bwkey"])
-price = np.where(val.vprsv == "V", val.verpr, val.stprs) / val.peinh.where(val.peinh > 0, 1)
-price = pd.Series(price, index=val.index)
-orders["tool_value_musd"] = (pd.Series(price.reindex(list(zip(orders.tool_matnr, orders.werks))).to_numpy())
-                             .fillna(0).to_numpy() * orders.psmng / 1e6)
-orders["build_date"] = orders.gstrp
-orders["kit_date"] = orders.gstrp - KIT
-builds = (orders.groupby("aufnr").agg(product=("tool_matnr", "first"), build_date=("build_date", "min"),
-                                      kit_date=("kit_date", "min"), tool_value_musd=("tool_value_musd", "sum"))
-          .reset_index().rename(columns={"aufnr": "build_id"}))
-horizon = builds[(builds.kit_date > AS_OF - pd.Timedelta(days=60)) &
-                 (builds.kit_date <= AS_OF + pd.Timedelta(weeks=HORIZON_WEEKS))].copy()
-horizon["already_past_kit_date"] = horizon.kit_date <= AS_OF
+    val = valuation.drop_duplicates(["matnr", "bwkey"]).set_index(["matnr", "bwkey"])
+    price = np.where(val.vprsv == "V", val.verpr, val.stprs) / val.peinh.where(val.peinh > 0, 1)
+    val_currency = pd.Series(val.index.get_level_values("bwkey"), index=val.index).map(
+        lambda k: currency_of_plant.get(k, "USD"))
+    price = pd.Series(price, index=val.index) * usd_factor(val_currency)
+    orders["tool_value_musd"] = (pd.Series(price.reindex(list(zip(orders.tool_matnr, orders.werks))).to_numpy())
+                                 .fillna(0).to_numpy() * orders.psmng / 1e6)
+    orders["build_date"] = orders.gstrp
+    orders["kit_date"] = orders.gstrp - KIT
+    builds = (orders.groupby("aufnr").agg(product=("tool_matnr", "first"), build_date=("build_date", "min"),
+                                          kit_date=("kit_date", "min"), tool_value_musd=("tool_value_musd", "sum"))
+              .reset_index().rename(columns={"aufnr": "build_id"}))
+    horizon = builds[(builds.kit_date > AS_OF - pd.Timedelta(days=60)) &
+                     (builds.kit_date <= AS_OF + pd.Timedelta(weeks=HORIZON_WEEKS))].copy()
+    horizon["already_past_kit_date"] = horizon.kit_date <= AS_OF
 
-purchased = set(plant_mat.loc[plant_mat.beskz == "F", "matnr"] + "|" + plant_mat.loc[plant_mat.beskz == "F", "werks"])
-reqs["part_id"] = reqs.matnr + "|" + reqs.werks
-reqs["qty"] = (reqs.bdmng - reqs.enmng).clip(lower=0)
-demand = (reqs[reqs.aufnr.isin(horizon.build_id) & (reqs.qty > 0) & reqs.part_id.isin(purchased)]
-          .groupby(["aufnr", "part_id"], as_index=False).qty.sum().rename(columns={"aufnr": "build_id"}))
-demand = demand.merge(horizon[["build_id", "kit_date"]], on="build_id")
-horizon = horizon[horizon.build_id.isin(demand.build_id)].reset_index(drop=True)
-on_hand = (stock.assign(part_id=stock.matnr + "|" + stock.werks).groupby("part_id").labst.sum())
+    plant_mat["part_id"] = plant_mat.matnr + "|" + plant_mat.werks
+    purchased = set(plant_mat.part_id[(plant_mat.beskz == "F") |
+                                      ((plant_mat.beskz == "X") & plant_mat.part_id.isin(erp.part_id))])
+    reqs["part_id"] = reqs.matnr + "|" + reqs.werks
+    reqs["qty"] = (reqs.bdmng - reqs.enmng).clip(lower=0)
+    demand = (reqs[reqs.aufnr.isin(horizon.build_id) & (reqs.qty > 0) & reqs.part_id.isin(purchased)]
+              .groupby(["aufnr", "part_id"], as_index=False).qty.sum().rename(columns={"aufnr": "build_id"}))
+    demand = demand.merge(horizon[["build_id", "kit_date"]], on="build_id")
+    horizon = horizon[horizon.build_id.isin(demand.build_id)].reset_index(drop=True)
+    on_hand = (stock.assign(part_id=stock.matnr + "|" + stock.werks).groupby("part_id").labst.sum())
 
-# Default vendor per part: fixed source (EORD-FLIFN) valid on AS_OF > most recent PO vendor
-src = source_list[(source_list.flifn.fillna("") != "") & (source_list.vdatu <= AS_OF) & (source_list.bdatu >= AS_OF)]
-default_vendor = (src.assign(part_id=src.matnr + "|" + src.werks).drop_duplicates("part_id")
-                  .set_index("part_id").lifnr
-                  .combine_first(lines.sort_values("created_date").groupby("part_id").supplier_id.last()))
-part_lead = lines.sort_values("created_date").groupby("part_id").quoted_lead_days.last()
-part_group = (mat.drop_duplicates("matnr").set_index("matnr").matkl)
+    # Default vendor per part: fixed source (EORD-FLIFN) valid on AS_OF > most recent PO vendor
+    src = source_list[(source_list.flifn.fillna("") != "") & (source_list.vdatu <= AS_OF) & (source_list.bdatu >= AS_OF)]
+    default_vendor = (src.assign(part_id=src.matnr + "|" + src.werks).drop_duplicates("part_id")
+                      .set_index("part_id").lifnr
+                      .combine_first(lines.sort_values("created_date").groupby("part_id").supplier_id.last()))
+    part_lead = lines.sort_values("created_date").groupby("part_id").quoted_lead_days.last()
+    part_group = (mat.drop_duplicates("matnr").set_index("matnr").matkl)
 
-# FIFO pegging per part: stock, then open POs by expected date; shortfall -> "not yet ordered"
-open_po = scored.merge(erp[["po_line_id"]], on="po_line_id")
-po_by_part = {p: g for p, g in open_po.sort_values("confirmed_date_asof").groupby("part_id")}
-supply_rows, peg = [], {}
-for part, d in demand.sort_values(["kit_date", "build_id"]).groupby("part_id"):
-    queue = [["STOCK", float(on_hand.get(part, 0))]]
-    pos = po_by_part.get(part, open_po.iloc[:0])
-    queue += [[r.po_line_id, float(r.qty)] for r in pos.itertuples()]
-    for r in d.itertuples():
-        need = r.qty
-        while need > 1e-9 and queue:
-            take = min(need, queue[0][1])
-            if queue[0][0] != "STOCK":
-                peg.setdefault(queue[0][0], r.build_id)
-            need -= take
-            queue[0][1] -= take
-            if queue[0][1] <= 1e-9:
-                queue.pop(0)
-        if need > 1e-9:
-            lead = part_lead.get(part, 60)
-            earliest = max(r.kit_date - BUFFER, AS_OF + pd.Timedelta(days=float(lead)))
-            supply_rows.append(dict(po_line_id=f"PLAN-{r.build_id}-{part}", build_id=r.build_id,
-                                    part_id=part, supplier_id=default_vendor.get(part, "UNKNOWN"),
-                                    qty=need, need_date=r.kit_date - BUFFER,
-                                    confirmed_date_asof=earliest, kind="not yet ordered"))
+    # FIFO pegging per part: stock, then open POs by expected date; shortfall -> "not yet ordered"
+    open_po = scored[scored.open_qty > 0].assign(qty=lambda d: d.open_qty)
+    po_by_part = {p: g for p, g in open_po.sort_values("confirmed_date_asof").groupby("part_id")}
+    supply_rows, peg = [], {}
+    for part, d in demand.sort_values(["kit_date", "build_id"]).groupby("part_id"):
+        queue = [["STOCK", float(on_hand.get(part, 0))]]
+        pos = po_by_part.get(part, open_po.iloc[:0])
+        queue += [[r.po_line_id, float(r.qty)] for r in pos.itertuples()]
+        for r in d.itertuples():
+            need = r.qty
+            while need > 1e-9 and queue:
+                take = min(need, queue[0][1])
+                if queue[0][0] != "STOCK":
+                    peg.setdefault(queue[0][0], r.build_id)
+                need -= take
+                queue[0][1] -= take
+                if queue[0][1] <= 1e-9:
+                    queue.pop(0)
+            if need > 1e-9:
+                lead = part_lead.get(part, 60)
+                earliest = max(r.kit_date - BUFFER, AS_OF + pd.Timedelta(days=float(lead)))
+                supply_rows.append(dict(po_line_id=f"PLAN-{r.build_id}-{part}", build_id=r.build_id,
+                                        part_id=part, supplier_id=default_vendor.get(part, "UNKNOWN"),
+                                        qty=need, need_date=r.kit_date - BUFFER,
+                                        confirmed_date_asof=earliest, kind="not yet ordered"))
 
-open_supply = open_po[open_po.part_id.isin(demand.part_id)].copy()
-open_supply["build_id"] = open_supply.po_line_id.map(peg).fillna("UNPEGGED")
-open_supply["kind"] = "open PO"
-supply = pd.concat([open_supply, pd.DataFrame(supply_rows)], ignore_index=True)
-supply["supplier_id"] = supply.supplier_id.fillna("UNKNOWN")
-print(f"horizon builds: {len(horizon)} | requirement rows: {len(demand):,} | supply lines: {len(supply):,} "
-      f"({(supply.kind == 'open PO').sum():,} open POs, {(supply.kind != 'open PO').sum():,} not yet ordered)")
+    open_supply = open_po[open_po.part_id.isin(demand.part_id)].copy()
+    open_supply["build_id"] = open_supply.po_line_id.map(peg).fillna("UNPEGGED")
+    open_supply["kind"] = "open PO"
+    supply = pd.concat([open_supply, pd.DataFrame(supply_rows)], ignore_index=True)
+    supply["supplier_id"] = supply.supplier_id.fillna("UNKNOWN")
+    print(f"horizon builds: {len(horizon)} | requirement rows: {len(demand):,} | supply lines: {len(supply):,} "
+          f"({(supply.kind == 'open PO').sum():,} open POs, {(supply.kind != 'open PO').sum():,} not yet ordered)")
 
-# COMMAND ----------
+    rng = np.random.default_rng(config.SEED)
+    arrivals = ctb.sample_arrivals(supply, erp, resid, AS_OF, rng, N_SIMS)
+    on_hand_demand = on_hand.reindex(demand.part_id.unique()).fillna(0)
+    demand_sorted, ready = ctb.allocate(demand, supply, on_hand_demand, arrivals)
+    parts_info = pd.DataFrame({"part_id": demand.part_id.unique()})
+    parts_info["commodity"] = parts_info.part_id.str.split("|").str[0].map(part_group).fillna("NONE")
+    parts_info["supplier_id"] = parts_info.part_id.map(default_vendor).fillna("UNKNOWN")
+    build_risk, _, blockers = ctb.summarise_builds(horizon, demand_sorted, ready, parts_info, AS_OF)
 
-rng = np.random.default_rng(config.SEED)
-arrivals = ctb.sample_arrivals(supply, erp, rng)
-on_hand_demand = on_hand.reindex(demand.part_id.unique()).fillna(0)
-demand_sorted, ready = ctb.allocate(demand, supply, on_hand_demand, arrivals)
-parts_info = pd.DataFrame({"part_id": demand.part_id.unique()})
-parts_info["commodity"] = parts_info.part_id.str.split("|").str[0].map(part_group).fillna("NONE")
-parts_info["supplier_id"] = parts_info.part_id.map(default_vendor).fillna("UNKNOWN")
-build_risk, delay, shares = ctb.summarise_builds(horizon, demand_sorted, ready, parts_info)
+    # Expedite list: each blocking (build, part), the revenue that expediting it alone would protect,
+    # and the open POs behind it
+    po_list = (supply[supply.kind == "open PO"].sort_values("confirmed_date_asof")
+               .groupby("part_id").po_line_id.apply(lambda s: ", ".join(s.head(5))).rename("open_po_lines"))
+    expedite = (blockers.merge(parts_info, on="part_id").merge(po_list, on="part_id", how="left")
+                .sort_values(["revenue_saved_if_expedited_musd", "p_blocks_build"], ascending=False).reset_index(drop=True))
 
-# Expedite list: each blocking (build, part) with the revenue it drives and the open POs behind it
-blk = shares.merge(build_risk[["build_id", "p_clear_to_build", "p_miss_quarter", "tool_value_musd"]], on="build_id")
-blk["revenue_driven_musd"] = (blk.p_blocks_build / (1 - blk.p_clear_to_build).clip(lower=1e-9)
-                              * blk.p_miss_quarter * blk.tool_value_musd)
-po_list = (supply[supply.kind == "open PO"].sort_values("confirmed_date_asof")
-           .groupby("part_id").po_line_id.apply(lambda s: ", ".join(s.head(5))).rename("open_po_lines"))
-expedite = (blk.merge(parts_info, on="part_id").merge(po_list, on="part_id", how="left")
-            .sort_values("revenue_driven_musd", ascending=False).reset_index(drop=True))
-
-print(f"builds at risk (P(clear) < 50%): {(build_risk.p_clear_to_build < 0.5).sum()} of {len(build_risk)} | "
-      f"revenue at risk: ${build_risk.revenue_at_risk_musd.sum():,.1f}M")
-display(build_risk.sort_values("revenue_at_risk_musd", ascending=False).head(25))
-display(expedite.head(25))
+    upcoming = build_risk[~build_risk.already_past_kit_date]
+    print(f"upcoming builds at risk (P(clear) < 50%): {(upcoming.p_clear_to_build < 0.5).sum()} of {len(upcoming)} | "
+          f"already past kit date: {len(build_risk) - len(upcoming)} | "
+          f"revenue at risk: ${build_risk.revenue_at_risk_musd.sum():,.1f}M")
+    display(build_risk.sort_values("revenue_at_risk_musd", ascending=False).head(25))
+    display(expedite.head(25))
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 6. Save results (Delta tables) and log to MLflow
+# MAGIC ## 6. Save results (Delta tables)
 
 # COMMAND ----------
 
@@ -596,14 +668,61 @@ outputs = {
     "build_risk": build_risk,
     "expedite_list": expedite,
     "po_model_metrics": metrics.assign(p10_p90_coverage=coverage),
+    "po_model_backtest": rolling,
 }
 if OUT:
     for name, pdf in outputs.items():
-        (to_spark(pdf.assign(**run_meta)).write.mode("overwrite").option("overwriteSchema", "true")
-         .saveAsTable(f"{OUT}.{name}"))
-        print(f"wrote {OUT}.{name} ({len(pdf):,} rows)")
+        if pdf is None or pdf.empty:
+            continue
+        table, sdf = f"{OUT}.{name}", to_spark(pdf.assign(**run_meta))
+        writer = sdf.write.format("delta").option("mergeSchema", "true")
+        if spark.catalog.tableExists(table):     # keep history; a re-run replaces only its own date + plants
+            writer = writer.mode("overwrite").option(
+                "replaceWhere", f"as_of_date = '{run_meta['as_of_date']}' AND plants = '{run_meta['plants']}'")
+        writer.saveAsTable(table)
+        print(f"wrote {table} ({len(pdf):,} rows)")
 else:
     print("output_schema is blank: results not written (set the widget to save Delta tables).")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 7. Monitoring: were earlier predictions right?
+# MAGIC
+# MAGIC Every run is kept by `as_of_date`. Once the lines of an earlier run have been due for
+# MAGIC `LABEL_MATURITY_DAYS`, compare them with the goods receipts. Retrain or investigate when the model
+# MAGIC error approaches the error of simply trusting the confirmed date, or coverage drifts from 80%.
+
+# COMMAND ----------
+
+if OUT:
+    cutoff = AS_OF - pd.Timedelta(days=config.LABEL_MATURITY_DAYS)
+    past = to_pd(spark.table(f"{OUT}.po_risk_scores")
+                 .filter((F.col("as_of_date") < str(AS_OF.date())) & (F.col("plants") == run_meta["plants"])
+                         & (F.col("confirmed_date_asof") <= F.lit(str(cutoff.date())).cast("timestamp")))
+                 .select("as_of_date", "po_line_id", "confirmed_date_asof", "p_late", "slip_p10", "slip_p50", "slip_p90"))
+    past = past.merge(erp[["po_line_id", "received_date"]], on="po_line_id")
+    if past.empty:
+        print("No earlier predictions are old enough to check yet.")
+    else:
+        slip = (past.received_date.fillna(AS_OF) - pd.to_datetime(past.confirmed_date_asof)).dt.days
+        monitoring = past.assign(
+            err_model=(slip - past.slip_p50).abs(), err_confirmed=slip.abs(),
+            late=(slip > config.LATE_THRESHOLD_DAYS).astype(float),
+            covered=((slip >= past.slip_p10) & (slip <= past.slip_p90)).astype(float),
+        ).groupby("as_of_date").agg(lines=("po_line_id", "size"), mae_model=("err_model", "mean"),
+                                    mae_confirmed_date=("err_confirmed", "mean"), predicted_late=("p_late", "mean"),
+                                    actual_late=("late", "mean"), coverage=("covered", "mean")).reset_index()
+        display(monitoring)
+        (to_spark(monitoring.assign(checked_on=str(AS_OF.date()), plants=run_meta["plants"])).write.format("delta")
+         .mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{OUT}.po_model_monitoring"))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 8. Log the run and all four models to MLflow
+
+# COMMAND ----------
 
 try:
     import mlflow
@@ -614,8 +733,11 @@ try:
         mlflow.log_metrics({"test_mae_days": float(ml["MAE days"]), "test_auc_late": float(ml["AUC late"]),
                             "test_precision_top10": float(ml["precision top10%"]),
                             "test_p10_p90_coverage": float(coverage),
-                            "revenue_at_risk_musd": float(build_risk.revenue_at_risk_musd.sum())})
-        mlflow.lightgbm.log_model(final["late"], "late_risk_classifier")
+                            "interval_widening_days": float(final_widen)})
+        if build_risk is not None:
+            mlflow.log_metric("revenue_at_risk_musd", float(build_risk.revenue_at_risk_musd.sum()))
+        for key, model in final.items():
+            mlflow.lightgbm.log_model(model, "late_risk_classifier" if key == "late" else f"slip_p{key * 100:.0f}")
     print("MLflow run logged.")
 except Exception as exc:  # MLflow is optional
     print(f"MLflow logging skipped: {exc}")

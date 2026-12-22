@@ -14,14 +14,13 @@ END = pd.Timestamp("2025-12-29")       # last build week (schedule is known in a
 TODAY = pd.Timestamp("2025-07-07")     # "now": the ERP only knows what happened before this
 
 # Model validation split (time-based, never random)
-TRAIN_CUTOFF = pd.Timestamp("2024-12-30")   # train on snapshots up to here, labels known by here
-TEST_START = pd.Timestamp("2025-01-06")
+TEST_START = pd.Timestamp("2025-01-06")     # training uses only what was known on this day
 TEST_END = pd.Timestamp("2025-03-31")       # test labels must be known by TODAY
 
-# Label maturity: only train on snapshots at least this old, so nearly all their PO lines have
-# arrived. Otherwise the very late lines are missing from training (censoring) and the model
-# learns that lateness is rarer than it really is.
-LABEL_MATURITY_DAYS = 120
+# Label maturity: learn from a PO snapshot once its due date (as known in that snapshot) is this
+# far in the past. Parts still missing by then count as "at least this late". Choosing rows by due
+# date, never by arrival, keeps very late parts in the data while using history that is still fresh.
+LABEL_MATURITY_DAYS = 45
 
 LATE_THRESHOLD_DAYS = 7      # "late" = arrives > 7 days after the current confirmed date
 KITTING_LEAD_DAYS = 7        # parts must be on hand this many days before the build starts

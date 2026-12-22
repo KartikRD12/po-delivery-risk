@@ -9,7 +9,11 @@ import numpy as np
 import pandas as pd
 
 from config import DATA_DIR, LATE_THRESHOLD_DAYS
-from generate_data import LUNAR_NEW_YEAR
+# Lunar New Year dates (supplier shutdowns). Extend when your history or horizon goes beyond this.
+LUNAR_NEW_YEAR = pd.to_datetime([
+    "2015-02-19", "2016-02-08", "2017-01-28", "2018-02-16", "2019-02-05", "2020-01-25",
+    "2021-02-12", "2022-02-01", "2023-01-22", "2024-02-10", "2025-01-29", "2026-02-17",
+    "2027-02-06", "2028-01-26", "2029-02-13", "2030-02-03"])
 
 DATE_COLS = ["need_date", "created_date", "original_promise", "ack_date", "received_date"]
 
@@ -18,7 +22,8 @@ NUMERIC_FEATURES = [
     "is_acked", "days_to_ack", "days_open_unacked",
     "n_date_changes", "total_push_days", "last_push_days", "days_since_last_change",
     "sup_mean_slip_365d", "sup_late_rate_365d", "sup_p90_slip_365d", "sup_n_received_365d",
-    "sup_mean_slip_90d", "sup_trend_90_vs_365", "sup_backlog_ratio", "network_backlog_ratio",
+    "sup_mean_slip_90d", "sup_trend_90_vs_365", "sup_backlog_ratio", "sup_due_month_load",
+    "network_backlog_ratio",
     "network_slip_90d",
     "part_mean_slip_hist", "part_n_received",
     "complexity", "is_new_part", "single_source", "log_unit_cost", "qty",
@@ -45,6 +50,7 @@ READABLE = {  # used to turn SHAP contributions into buyer-friendly reasons
     "sup_n_received_365d": "supplier deliveries in last 12m",
     "sup_trend_90_vs_365": "supplier getting worse (90d vs 12m)",
     "sup_backlog_ratio": "supplier open backlog vs normal",
+    "sup_due_month_load": "supplier workload in the due month vs normal",
     "network_backlog_ratio": "total open POs (all suppliers) vs past year",
     "network_slip_90d": "avg slip across all suppliers last 90d",
     "part_mean_slip_hist": "this part's historical slip (days)",
@@ -56,9 +62,10 @@ READABLE = {  # used to turn SHAP contributions into buyer-friendly reasons
 }
 
 
-def load_erp():
-    po = pd.read_csv(DATA_DIR / "erp_po_lines.csv", parse_dates=DATE_COLS)
-    ch = pd.read_csv(DATA_DIR / "erp_po_changes.csv", parse_dates=["change_date", "new_confirmed_date"])
+def load_erp(prefix="erp"):
+    """prefix='erp' = what the ERP knows today; 'truth' = full history (backtests only)."""
+    po = pd.read_csv(DATA_DIR / f"{prefix}_po_lines.csv", parse_dates=DATE_COLS)
+    ch = pd.read_csv(DATA_DIR / f"{prefix}_po_changes.csv", parse_dates=["change_date", "new_confirmed_date"])
     parts = pd.read_csv(DATA_DIR / "erp_parts.csv")
     sups = pd.read_csv(DATA_DIR / "erp_suppliers.csv")
     po = po.merge(parts.drop(columns=["supplier_id", "commodity"]), on="part_id") \
@@ -71,7 +78,8 @@ def load_erp():
 def _supplier_history(po, asof, days):
     win = po[(po.received_date <= asof) & (po.received_date > asof - pd.Timedelta(days=days))]
     g = win.groupby("supplier_id")["hist_slip"]
-    return pd.DataFrame({"mean": g.mean(), "late": g.apply(lambda s: (s > LATE_THRESHOLD_DAYS).mean()),
+    late = (win.hist_slip > LATE_THRESHOLD_DAYS).groupby(win.supplier_id).mean()
+    return pd.DataFrame({"mean": g.mean(), "late": late,
                          "p90": g.quantile(0.9), "n": g.size()})
 
 
@@ -121,6 +129,17 @@ def snapshot(po, ch, asof, backlog_history):
     s["network_backlog_ratio"] = open_now.sum() / (sum(total_hist) / len(total_hist)) if total_hist else 1.0
     recent = po[(po.received_date <= asof) & (po.received_date > asof - pd.Timedelta(days=90))]
     s["network_slip_90d"] = recent.hist_slip.mean()
+
+    # Supplier workload in the month this line is due vs. its usual month (from POs placed so far)
+    placed = po[po.created_date <= asof]
+    month = placed.original_promise.dt.year * 12 + placed.original_promise.dt.month
+    per_month = placed.groupby([placed.supplier_id, month]).size()
+    this_month = asof.year * 12 + asof.month
+    past = per_month[per_month.index.get_level_values(1) < this_month]
+    usual = past.groupby(level=0).mean()
+    due_m = s.confirmed_date_asof.dt.year * 12 + s.confirmed_date_asof.dt.month
+    load = per_month.reindex(pd.MultiIndex.from_arrays([s.supplier_id, due_m])).to_numpy()
+    s["sup_due_month_load"] = load / s.supplier_id.map(usual).to_numpy()
 
     # Part-level history
     hp = po[po.received_date <= asof].groupby("part_id")["hist_slip"].agg(["mean", "size"])

@@ -16,15 +16,17 @@ the same method on **real SAP ECC tables** in Databricks. Dollar figures are ill
 
 ```
 local/                      runs anywhere (laptop, Colab) on synthetic data
-  run_all.py                entry point: runs steps 1-5
+  run_all.py                entry point: runs steps 1-6 (--quick skips step 5)
   requirements.txt
   pipeline/                 the method itself (also reused by the Databricks notebook)
     config.py               settings (dates, horizon, buffers, number of simulation runs)
     generate_data.py        step 1: synthetic ERP data + hidden ground truth
     features.py             step 2: point-in-time feature snapshots
     train_po_model.py       step 3: PO delivery models, baselines, calibration, scoring
-    clear_to_build.py       step 4: Monte Carlo clear-to-build, expedite list, backtest
-    report.py               step 5: writes outputs/results.md
+    clear_to_build.py       step 4: Monte Carlo clear-to-build, expedite list, backtest vs simple rules
+    rolling_backtest.py     step 5: repeats the whole backtest from 6 different dates
+    report.py               step 6: writes outputs/results.md
+  tests/                    fast checks: no future leakage, allocation, revenue attribution
   outputs/results.md        latest results
 dbx/                        Databricks
   sap_ecc_databricks.py     notebook: SAP ECC (rd_ecc) -> model -> simulation -> Delta tables + MLflow
@@ -37,18 +39,35 @@ docs/
 ```
 cd local
 python -m pip install -r requirements.txt
-python run_all.py          # about 2 minutes; writes local/outputs/results.md
+python run_all.py          # about 5 minutes on 4 cores; writes local/outputs/results.md
+python -m pytest tests -q  # a few seconds
 ```
 
 ## Run on Databricks with SAP ECC data
 
 1. Add this repo as a Databricks **Git folder** (keep the whole repo: the notebook imports `local/pipeline/`).
-2. Open `dbx/sap_ecc_databricks.py`, attach a cluster (Databricks Runtime ML 14.3 LTS or newer).
+2. Open `dbx/sap_ecc_databricks.py`, attach a cluster (single user, Databricks Runtime ML 15.4 LTS or newer).
 3. Set the widgets (`sap_schema` = `rd_ecc`, `output_schema`, `plants`, ...) and **Run all**.
 
 It reads EKKO, EKPO, EKET, EKES, EKBE, CDHDR, CDPOS, LFA1, MARA, MARC, MARD, MBEW, EINA, EINE,
-EORD, AUFK, AFKO, AFPO and RESB, and writes `po_risk_scores`, `build_risk`, `expedite_list` and
-`po_model_metrics` as Delta tables.
+EORD, AUFK, AFKO, AFPO and RESB, plus T001K, T001 and TCURX for currencies if available. It writes
+Delta tables and keeps every run by `as_of_date` (a re-run replaces only its own date):
+
+| Table | Content |
+|---|---|
+| `po_risk_scores` | every open PO line: P(late), delay range, reasons |
+| `build_risk`, `expedite_list` | clear-to-build result per order, blocking parts |
+| `po_model_metrics`, `po_model_backtest` | test scores, latest quarter and earlier quarters |
+| `po_model_monitoring` | earlier predictions compared with the goods receipts that followed |
+
+All four models are logged to MLflow. Things to know before trusting the numbers:
+
+- **Past as-of dates work for the PO model only.** SAP overwrites stock (MARD), requirements (RESB) and
+  orders, so clear-to-build is skipped for past dates. To backtest it, start keeping daily copies now.
+- **Set `fx_to_usd`** if you buy or value stock in other currencies. Amounts without a rate are left out.
+- **Tool value is the valuation price (cost), not the selling price.** Join the sales order for real revenue.
+- Tested on Spark 3.5 + Delta + pandas 1.5 with SAP-shaped synthetic tables, including partial receipts,
+  reversals, returns, order units, yen prices and stock transfers. **Not yet run on real SAP data.**
 
 ---
 
@@ -62,8 +81,8 @@ part doesn't arrive. That leads to:
 - **Build slips that push revenue into the next quarter.**
 - **Excess safety stock**, because nobody trusts the dates.
 
-In the backtest below, the "trust the supplier" view flagged **1** build as short. **51 of 85**
-actually slipped. The model ranks those builds with an AUC of **0.85**.
+In the backtests below, confirmed dates almost never flag a build as short in advance (0 or 1 per
+date), while on average 58 to 76% of builds then slip.
 
 ---
 
@@ -119,31 +138,33 @@ This gives 119 weekly snapshots and about 370k rows.
 
 - **LightGBM classifier** gives P(late), which ranks the buyer's action list.
 - **LightGBM quantile regression** at P10 / P50 / P90 gives a slip *range*, which step 4 needs.
-- **Time-based split:** train on snapshots until late 2024, test on Q1 2025. Never split randomly.
-- **Label maturity (120 days):** only train on snapshots old enough that nearly all their lines have arrived.
-- **Conformal calibration:** widen the P10-P90 band using errors on a held-out slice, so it really covers about 80%.
+- **Time-based split:** train on what was known on 6 January 2025, test on Q1 2025. Never split randomly. Repeated on 4 quarters.
+- **Labels as known at the cutoff:** train on lines whose due date is at least 45 days past. Parts still
+  missing count as late with the delay so far, so the worst lines are not dropped.
+- **Conformal calibration:** widen the P10-P90 band using errors on the most recent held-out quarter, from a
+  model that never saw those outcomes. It covers 80.4% of the test lines (target 80%).
 - **SHAP explanations:** each line gets its top 3 reasons in plain words, for example
   "supplier late rate last 12m = 0.96; days without supplier acknowledgement = 26".
 
-**Results on the out-of-time test (57k rows):**
+**Results on the out-of-time test (54k rows):**
 
 | Approach | MAE days | AUC (late) | Precision in top 10% |
 |---|---|---|---|
-| A: trust supplier confirmed date | 8.66 | n/a | n/a |
-| B: supplier historical average | 6.26 | 0.69 | 75% |
-| **ML model** | **5.73** | **0.80** | **92%** |
+| A: trust supplier confirmed date | 8.77 | n/a | n/a |
+| B: supplier historical average | 6.31 | 0.71 | 74% |
+| **ML model** | **5.21** | **0.82** | **96%** |
 
-The 10% of lines the model flags are late 92% of the time, so buyers spend their time on
-the right POs. The model also gives **early warnings**: 356 lines due more than 2 weeks
-out have P(late) ≥ 50% even though the supplier has not pushed the date yet.
+The model beats both baselines in all 4 test quarters (MAE 4.4 to 5.4 days, AUC 0.77 to 0.85). Precision in
+the top 10% ranges from 69% in a calm quarter (18% of lines late) to 96% in a stressed one (42% late).
+It also gives **early warnings**: 477 lines due more than 2 weeks out have P(late) >= 50%.
 
 ## Step 4: Clear-to-build simulation (`clear_to_build.py`)
 
 For the 85 builds in the next 12 weeks (3,643 supply lines), it runs 2,000 simulations:
 
 1. **Sample an arrival date for every supply line.**
-   `slip = model P50 + supplier-week shock + line-level noise`. Both error terms are drawn from the
-   model's own held-out errors (a *hierarchical bootstrap*). POs not placed yet use the supplier's
+   `slip = model P50 + supplier shock (shared by lines due in the same 4 weeks) + line-level noise`. Both error terms are drawn from the
+   model's own held-out errors over the last 4 quarters (a *hierarchical bootstrap*). POs not placed yet use the supplier's
    historical slip.
 2. **Allocate supply to builds** first-come-first-served by kit date. On-hand stock and early
    arrivals are used first (simple MRP pegging).
@@ -151,15 +172,25 @@ For the 85 builds in the next 12 weeks (3,643 supply lines), it runs 2,000 simul
 
 **Outputs:**
 - **Per build:** P(clear-to-build), expected delay, P(miss quarter-end), revenue at risk, and the top blocking parts.
-- **Expedite list:** PO lines ranked by the revenue they put at risk. Use it to decide where to spend expedite money.
+- **Expedite list:** blocking parts ranked by the revenue that expediting that part alone would protect.
 
-**Backtest against what actually happened after TODAY:**
+**Backtest: what it can and cannot do.** The whole chain was replayed from 6 dates in this data set and
+from 4 dates in each of 3 other randomly generated data sets that were not used for design (18 dates,
+about 1,600 builds). Averages per date:
 
-| | Trust supplier dates | Simulation |
-|---|---|---|
-| Builds flagged | 1 | ranked by risk |
-| Recall of the 51 builds that slipped | 2% | AUC 0.85, 94% precision at P ≥ 0.5 |
-| The 3 builds that missed quarter-end ($20.8M) | 0 caught | **all 3 in the top-4 list** |
+| Question | Simulation | Best simple rule | Verdict |
+|---|---|---|---|
+| Which builds will slip? (AUC), 6 dates here | 0.66 | 0.56 (confirmed dates) | better |
+| Which builds will slip? (AUC), 12 fresh dates | 0.81 | 0.71 (days until kit date) | better |
+| Is the part that really blocked the build in the top 3? | 44% | 47% (confirmed dates) | **no better** |
+| Quarter-end misses caught in the top 10, 12 fresh dates | 74 of 78 | 77 of 78 (least days to quarter-end) | **no better** |
+
+- **Probabilities are too optimistic.** Builds given a 0-20% chance of slipping slipped 48% of the time, and
+  revenue at risk is usually too low. Use the ranking, not the absolute numbers.
+- Results vary a lot by date: AUC from 0.56 to 0.98.
+- An earlier version of this README reported an AUC of 0.85 and "all 3 quarter misses in the top 4". That was
+  one date, the design had been tuned on it, and the list length depended on the answer. On that same date the
+  corrected version scores **0.56**.
 
 ## Five problems found while building this (good interview material)
 
@@ -172,13 +203,12 @@ Each one is a real-world trap. The fix is in the code.
    which are the ones that stop builds. **Fix:** sample the model's real empirical errors.
 3. **No tail dependence.** The data showed that when one of a supplier's lines is in the worst 5%,
    **45%** of its other lines that week are too. A Gaussian copula gives 13%, and a t-copula about 29%.
-   **Fix:** a hierarchical bootstrap with one shared "supplier-week shock" per simulation. Build-level
-   AUC went from **0.62 to 0.80**.
+   **Fix:** a hierarchical bootstrap with a shared supplier shock.
 4. **Label censoring.** Snapshots near the training cutoff only contain lines that had *already*
-   arrived, so very late lines are missing. **Fix:** a 120-day label maturity window.
+   arrived, so very late lines are missing. **Fix:** choose rows by due date, never by arrival,
+   and count missing parts as late.
 5. **Drift in an upcycle.** The late rate rose from about 25% to 40% in Q1 2025 as demand ramped.
-   Market-wide load features helped (build AUC 0.85), but probabilities are still under-confident.
-   Ranking holds up. **In production:** retrain monthly, recalibrate on the most recent mature data,
+   Market-wide load features help, but build probabilities are still too optimistic. **In production:** retrain monthly, recalibrate on the most recent mature data,
    and add external signals (book-to-bill, supplier capacity surveys).
 
 ## Business case (illustrative, replace with real figures)
@@ -208,8 +238,9 @@ actual receipts come in, and retrain monthly.
 
 ## Limitations and next steps
 
-- One backtest point in time (85 builds). A real project would run a **rolling-origin backtest** over many past quarters.
-- One PO line per (build, part); no partial receipts, alternate parts or second sources.
+- Build probabilities need recalibration once real outcomes exist (the Databricks tables now keep that history).
+- Naming the blocking part needs work: today it adds nothing over simple rules.
+- No alternate parts or second sources. Parts in quality inspection are not counted as stock.
 - Allocation is simple first-come-first-served. Real MRP has priorities, reservations and buyer actions (expedites).
 - Next steps: an optimization layer (which expedites give the most revenue per dollar), a GenAI
   parser for supplier confirmation emails (better acknowledgement data), and survival models for censored lines.

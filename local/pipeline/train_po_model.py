@@ -12,8 +12,8 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score, brier_score_loss, mean_absolute_error
 
-from config import (TODAY, TRAIN_CUTOFF, TEST_START, TEST_END, OUT_DIR, DATA_DIR, SEED,
-                    LABEL_MATURITY_DAYS)
+from config import (TODAY, TEST_START, TEST_END, OUT_DIR, DATA_DIR, SEED,
+                    LABEL_MATURITY_DAYS, LATE_THRESHOLD_DAYS)
 from features import load_erp, build_snapshots, FEATURES, READABLE
 
 QUANTILES = [0.1, 0.5, 0.9]
@@ -21,10 +21,15 @@ PARAMS = dict(n_estimators=400, learning_rate=0.05, num_leaves=31, min_child_sam
               subsample=0.8, subsample_freq=1, colsample_bytree=0.8, random_state=SEED, verbose=-1)
 
 
-def fit_models(train):
+def set_threads(n):
+    """Threads per LightGBM fit; use 1 when several fits run in parallel processes."""
+    PARAMS["n_jobs"] = n
+
+
+def fit_models(train, quantiles=QUANTILES, classifier=True):
     X, y = train[FEATURES], train.slip_vs_confirmed
-    models = {"late": lgb.LGBMClassifier(**PARAMS).fit(X, train.is_late.astype(int))}
-    for q in QUANTILES:
+    models = {"late": lgb.LGBMClassifier(**PARAMS).fit(X, train.is_late.astype(int))} if classifier else {}
+    for q in quantiles:
         models[q] = lgb.LGBMRegressor(objective="quantile", alpha=q, **PARAMS).fit(X, y)
     return models
 
@@ -41,23 +46,78 @@ def predict(models, df, widen=0.0):
     return out
 
 
-def conformal_widening(train, coverage=0.80):
-    """Split-conformal (CQR): fit on older training data, measure how far actuals fall outside
-    the P10-P90 band on the most recent training slice, and widen by that amount."""
-    cut = train.snapshot_date.max()
-    core = train[train.snapshot_date <= cut - pd.Timedelta(days=182)]
-    cal = train[(train.snapshot_date > cut - pd.Timedelta(days=182)) &
-                (train.snapshot_date <= cut - pd.Timedelta(days=91))]
-    p = predict(fit_models(core), cal)
-    y = cal.slip_vs_confirmed
-    err = np.maximum(p.slip_p10 - y, y - p.slip_p90)
-    level = min(1.0, coverage * (1 + 1 / len(cal)))
-    # Raw residuals by days-to-due keep the real (heavy, horizon-dependent) tail for step 4
-    resid = pd.DataFrame({"supplier_id": cal.supplier_id.to_numpy(),
-                          "snapshot_date": cal.snapshot_date.to_numpy(),
-                          "days_to_confirmed_due": cal.days_to_confirmed_due.to_numpy(),
-                          "residual": (y - p.slip_p50).to_numpy()})
-    return float(np.quantile(err, level)), resid
+def mature(snaps, cutoff):
+    """Training rows and labels exactly as they were known on `cutoff`.
+
+    Keeps rows whose confirmed due date passed at least LABEL_MATURITY_DAYS ago. A part that has
+    still not arrived gets the slip so far as its label: it is certainly late, and because that
+    value lies above P10/P50/P90 the quantile loss treats it correctly."""
+    due_ok = snaps.confirmed_date_asof <= cutoff - pd.Timedelta(days=LABEL_MATURITY_DAYS)
+    rows = snaps[due_ok & (snaps.snapshot_date <= cutoff)].copy()
+    arrival = rows.received_date.where(rows.received_date <= cutoff, cutoff)
+    rows["slip_vs_confirmed"] = (arrival - rows.confirmed_date_asof).dt.days
+    rows["is_late"] = (rows.slip_vs_confirmed > LATE_THRESHOLD_DAYS).astype(int)
+    return rows
+
+
+def heldout_errors(snaps, cutoff, coverage=0.80, windows=4, window_days=91):
+    """Honest model errors from up to `windows` past quarters, using only data known on `cutoff`.
+
+    For each quarter the model is refitted with what was known when it started and scored on the
+    snapshots that followed. Returns
+      * the P10-P90 widening (conformal / CQR), from the most recent quarter
+      * all P50 errors, which step 4 samples from. Several quarters are needed because supplier
+        disruptions are rare: one quiet quarter would make the future look too safe."""
+    known = mature(snaps, cutoff)
+    end, widen, errors = cutoff - pd.Timedelta(days=LABEL_MATURITY_DAYS), None, []
+    for k in range(windows):
+        start = end - pd.Timedelta(days=window_days)
+        core = mature(snaps, start)
+        cal = known[(known.snapshot_date > start) & (known.snapshot_date <= end)]
+        if core.snapshot_date.nunique() < 13 or cal.empty:
+            break
+        X, y = cal[FEATURES], cal.slip_vs_confirmed
+        m = fit_models(core, QUANTILES if k == 0 else [0.5], classifier=False)
+        if k == 0:
+            band = np.sort(np.column_stack([m[q].predict(X) for q in QUANTILES]), axis=1)
+            miss = np.maximum(band[:, 0] - y, y - band[:, 2])
+            widen = float(np.quantile(miss, min(1.0, coverage * (1 + 1 / len(cal)))))
+        errors.append(cal[["supplier_id", "snapshot_date", "confirmed_date_asof",
+                           "days_to_confirmed_due"]].assign(residual=y - m[0.5].predict(X), quarters_ago=k))
+        end = start
+    if not errors:
+        raise ValueError("Not enough history to calibrate: about 12 months of PO snapshots are needed.")
+    return widen, pd.concat(errors, ignore_index=True)
+
+
+def time_split(snaps, test_start, test_end, known_on):
+    """Out-of-time split: train on what was known at test_start; test labels as known on `known_on`."""
+    test = mature(snaps, known_on)
+    return mature(snaps, test_start), test[(test.snapshot_date >= test_start) & (test.snapshot_date <= test_end)]
+
+
+def test_window(last_date, k=0, weeks=13):
+    """k-th most recent test quarter. It ends 17 weeks back so lines due weeks later are known too."""
+    end = last_date - pd.Timedelta(weeks=17 + 13 * k)
+    return end - pd.Timedelta(weeks=weeks - 1), end
+
+
+def rolling_po_backtest(snaps, last_date, folds=4):
+    """Repeat the out-of-time test on several earlier quarters: is the result stable?"""
+    rows = []
+    for k in range(folds):
+        start, end = test_window(last_date, k)
+        train, test = time_split(snaps, start, end, last_date)
+        if len(test) < 500 or train.snapshot_date.nunique() < 26:
+            break
+        metrics = evaluate(train, test, fit_models(train), 0.0)[0]
+        conf, sup, ml = (metrics.iloc[i] for i in range(3))
+        rows.append({"test quarter": f"{start.date()} to {end.date()}", "test rows": len(test),
+                     "late rate": test.is_late.mean(), "MAE confirmed": conf["MAE days"],
+                     "MAE supplier avg": sup["MAE days"], "MAE model": ml["MAE days"],
+                     "AUC supplier avg": sup["AUC late"], "AUC model": ml["AUC late"],
+                     "precision top10%": ml["precision top10%"]})
+    return pd.DataFrame(rows)
 
 
 def top_reasons(model, df, k=3):
@@ -123,29 +183,23 @@ def main():
     dates = pd.date_range("2023-04-03", TODAY, freq="W-MON")
     snaps = build_snapshots(po, ch, dates)
     snaps.to_pickle(DATA_DIR / "snapshots.pkl")
-    labeled = snaps[snaps.slip_vs_confirmed.notna()]
-    print(f"[2] snapshots: {len(dates)} weeks, {len(snaps):,} rows, labeled {len(labeled):,}")
+    print(f"[2] snapshots: {len(dates)} weeks, {len(snaps):,} rows")
 
     # --- honest time-based split ---
-    maturity = pd.Timedelta(days=LABEL_MATURITY_DAYS)
-    train = labeled[(labeled.snapshot_date <= TRAIN_CUTOFF - maturity) &
-                    (labeled.received_date <= TRAIN_CUTOFF)]
-    test_all = snaps[(snaps.snapshot_date >= TEST_START) & (snaps.snapshot_date <= TEST_END)]
-    test = test_all[test_all.slip_vs_confirmed.notna()]
-    print(f"[3] train rows={len(train):,}  test rows={len(test):,} "
-          f"(dropped {1 - len(test) / len(test_all):.1%} test rows not yet received by TODAY)")
+    train, test = time_split(snaps, TEST_START, TEST_END, TODAY)
+    print(f"[3] train rows={len(train):,}  test rows={len(test):,}")
 
     models = fit_models(train)
     _, raw_cov, _, _ = evaluate(train, test, models, 0.0)
-    widen, _ = conformal_widening(train)
+    widen, _ = heldout_errors(snaps, TEST_START, windows=1)
     metrics, coverage, calib, imp = evaluate(train, test, models, widen)
     print(metrics.round(3).to_string(index=False))
     print(f"    P10-P90 coverage: raw {raw_cov:.1%} -> conformal (+/-{widen:.1f}d) {coverage:.1%} (target 80%)")
 
-    # --- final model: all labeled history, minus recent snapshots whose labels are censored ---
-    final_train = labeled[labeled.snapshot_date <= TODAY - maturity]
+    # --- final model: all labeled history, labels as known today ---
+    final_train = mature(snaps, TODAY)
     final = fit_models(final_train)
-    final_widen, resid = conformal_widening(final_train)
+    final_widen, resid = heldout_errors(snaps, TODAY)
     resid.to_csv(DATA_DIR / "calibration_residuals.csv", index=False)
     open_now = snaps[snaps.snapshot_date == TODAY].copy()
     scored = pd.concat([open_now, predict(final, open_now, final_widen)], axis=1)
@@ -159,7 +213,9 @@ def main():
     print(f"    scored {len(scored):,} open PO lines as of {TODAY.date()}")
 
     OUT_DIR.mkdir(exist_ok=True)
-    return dict(metrics=metrics, coverage=coverage, raw_coverage=raw_cov, widen=widen, calib=calib, importance=imp,
+    rolling = rolling_po_backtest(snaps, TODAY)
+    print(rolling.round(3).to_string(index=False))
+    return dict(metrics=metrics, rolling=rolling, coverage=coverage, raw_coverage=raw_cov, widen=widen, calib=calib, importance=imp,
                 n_train=len(train), n_test=len(test), scored=scored[keep])
 
 
