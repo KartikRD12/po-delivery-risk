@@ -125,8 +125,9 @@ def sap(table, cols, dates=(), numbers=()):
     """Select columns from an SAP table. A column ending in '?' is optional (null if missing)."""
     df = spark.table(f"{SRC}.{table}")
     actual = {c.lower(): c for c in df.columns}
-    if SAP_CLIENT and "mandt" in actual:
-        df = df.filter(F.col(actual["mandt"]) == SAP_CLIENT)
+    client = actual.get("mandt") or actual.get("mandant")      # CDHDR/CDPOS call it MANDANT
+    if SAP_CLIENT and client:
+        df = df.filter(F.col(client) == SAP_CLIENT)
     out = []
     for c in cols:
         optional, name = c.endswith("?"), c.rstrip("?").lower()
