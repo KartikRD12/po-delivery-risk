@@ -58,6 +58,7 @@ dbutils.widgets.text("horizon_weeks", "12", "Clear-to-build horizon (weeks)")
 dbutils.widgets.text("n_sims", "2000", "Monte Carlo runs")
 dbutils.widgets.text("max_training_rows", "1500000", "Snapshot rows to keep (lower = less memory)")
 dbutils.widgets.text("simulate_builds", "auto", "Clear-to-build: auto (only if as-of is current) / yes / no")
+dbutils.widgets.text("confirmation_types", "AB,LA", "Supplier confirmation types to use (EKES-EBTYP)")
 dbutils.widgets.text("fx_to_usd", "", "Currency rates to USD, e.g. EUR:1.08,JPY:0.0067")
 dbutils.widgets.text("dead_po_days", "180", "Ignore PO lines never received this many days after due")
 
@@ -92,6 +93,7 @@ if SIM_MODE not in {"auto", "yes", "no"}:
 SIMULATE = SIM_MODE == "yes" or (SIM_MODE == "auto" and (RUN_DAY - AS_OF).days <= 1)
 FX = {"USD": 1.0, **{k.strip().upper(): float(v) for k, v in
                      (x.split(":") for x in dbutils.widgets.get("fx_to_usd").split(",") if x.strip())}}
+CONF_TYPES = [t.strip().upper() for t in dbutils.widgets.get("confirmation_types").split(",") if t.strip()]
 MAX_ROWS = int(dbutils.widgets.get("max_training_rows") or 1_500_000)
 MAX_PO_LINES = 3_000_000                      # stop with a clear message instead of running out of memory
 DEAD_PO_DAYS = int(dbutils.widgets.get("dead_po_days") or 180)
@@ -890,6 +892,38 @@ print(f"SAP source: {SRC} | as-of {AS_OF.date()} | history from {HIST_START.date
 
 # COMMAND ----------
 
+def to_spark(pdf):
+    """pandas -> Spark with Delta-safe column names. Dates travel as text, so the session time zone
+    (some workspaces use names like 'PST' that Python does not know) and empty columns cannot break it."""
+    pdf = pdf.copy()
+    pdf.columns = [re.sub(r"[^0-9a-zA-Z_]+", "_", str(c)).strip("_").lower() for c in pdf.columns]
+    fields, date_cols = [], []
+    for c in pdf.columns:
+        kind = pdf[c].dtype
+        if pd.api.types.is_datetime64_any_dtype(kind):
+            date_cols.append(c)
+            pdf[c] = pdf[c].dt.strftime("%Y-%m-%d")
+        if pd.api.types.is_bool_dtype(kind):
+            fields.append(T.StructField(c, T.BooleanType()))
+        elif pd.api.types.is_integer_dtype(kind):
+            pdf[c] = pdf[c].astype("int64")
+            fields.append(T.StructField(c, T.LongType()))
+        elif pd.api.types.is_float_dtype(kind):
+            pdf[c] = pdf[c].astype("float64")
+            fields.append(T.StructField(c, T.DoubleType()))
+        else:
+            pdf[c] = [None if pd.isna(v) else str(v) for v in pdf[c]]
+            fields.append(T.StructField(c, T.StringType()))
+    sdf = spark.createDataFrame(pdf, schema=T.StructType(fields))
+    for c in date_cols:
+        sdf = sdf.withColumn(c, F.to_date(c))
+    return sdf
+
+
+def show(pdf):
+    display(to_spark(pdf))
+
+
 KEY_WIDTH = {"ebeln": 10, "ebelp": 5, "etenr": 4, "etens": 4, "aufnr": 12}
 
 
@@ -974,10 +1008,12 @@ po_items = (po_all_items.filter(F.col("aedat") >= hist_start)
             .unionByName(po_all_items.filter(F.col("aedat") < hist_start).join(old_open, ["ebeln", "ebelp"], "left_semi")))
 lines_sp = po_items.join(eket, ["ebeln", "ebelp"])
 
+conf_types_sp = (sap("EKES", ["ebeln", "ebelp", "ebtyp"]).join(po_items.select("ebeln", "ebelp"), ["ebeln", "ebelp"], "left_semi")
+                 .groupBy("ebtyp").count())
 # Supplier confirmations (AB = order acknowledgement, LA = shipping notification / inbound delivery)
 ekes_sp = (sap("EKES", ["ebeln", "ebelp", "etens", "ebtyp", "eindt", "menge", "erdat"],
                dates=["eindt", "erdat"], numbers=["menge"])
-           .filter(F.col("ebtyp").isin("AB", "LA") & (F.col("menge") > 0))
+           .filter(F.col("ebtyp").isin(CONF_TYPES) & (F.col("menge") > 0))
            .join(po_items.select("ebeln", "ebelp"), ["ebeln", "ebelp"], "left_semi"))
 
 # Goods receipts (PO history, transaction type 1 = goods receipt)
@@ -1026,6 +1062,7 @@ marc = (plant_filter(sap("MARC", ["matnr", "werks", "plifz", "beskz"], numbers=[
         .join(parts_used, "matnr", "left_semi"))
 eina = (sap("EINA", ["infnr", "matnr", "lifnr", "loekz"]).filter(blank("loekz")).drop("loekz")
         .join(bought, "matnr", "left_semi"))
+pairs = po_items.select("matnr", "lifnr", "ekorg").distinct()
 eine = sap("EINE", ["infnr", "ekorg", "werks", "aplfz"], numbers=["aplfz"])
 if PLANTS:
     eine = eine.filter(blank("werks") | F.col("werks").isin(PLANTS))
@@ -1066,13 +1103,18 @@ if n_lines == 0:
 if n_lines > MAX_PO_LINES:
     raise ValueError(f"{n_lines:,} PO lines is too much for one notebook: choose fewer plants or lookback_years.")
 lines = load("PO lines", lines_sp)
+found = {str(t): n for t, n in to_pd(conf_types_sp).itertuples(index=False)}
+print(f"confirmation types in EKES for these POs: {found or 'none'} | used: {CONF_TYPES}")
 ekes = load("confirmations", ekes_sp)
 ekbe = load("goods receipts", ekbe_sp)
 cd = load("date changes", changes_sp)
 vendors = load("vendors", lfa1)
 mat = load("materials", mara)
 plant_mat = load("material/plant", marc)
-info = load("info records", eina.join(eine, "infnr"))
+info_sp = eina.join(eine, "infnr")
+info = load("info records", info_sp.join(pairs, ["matnr", "lifnr", "ekorg"], "left_semi")
+            .groupBy("matnr", "lifnr", "ekorg", "werks").agg(F.max("aplfz").alias("aplfz")))
+vendor_count = load("vendors per material", info_sp.groupBy("matnr").agg(F.countDistinct("lifnr").alias("n")))
 stock = load_if_simulating("stock", mard.groupBy("matnr", "werks").agg(F.sum("labst").alias("labst")))
 source_list = load_if_simulating("source list", eord)
 valuation = load_if_simulating("tool prices", mbew)
@@ -1189,7 +1231,7 @@ changes = changes[["po_line_id", "change_date", "push_days", "new_confirmed_date
 lines["original_promise"] = lines.po_line_id.map(first_expected).fillna(lines.original_promise)
 
 # Acknowledgement date = first order acknowledgement (AB) on the line
-lines["ack_date"] = lines.po_line_id.map(conf[conf.ebtyp == "AB"].groupby("po_line_id").erdat.min())
+lines["ack_date"] = lines.po_line_id.map(conf[conf.ebtyp != "LA"].groupby("po_line_id").erdat.min())
 
 # Receipts: FIFO by quantity, reversals (SHKZG = H) subtract. A line is received on the first day
 # from which net receipts cover it for good, so a receipt that was later reversed does not count.
@@ -1222,7 +1264,10 @@ if lines.empty:
 del ekbe, gr, rec, target, ekes, ekes_cd, cd, conf, conf_events, req_events, ev      # free memory
 
 print(f"lines kept: {len(lines):,} | received: {lines.received_date.notna().mean():.0%} | "
-      f"date changes: {len(changes):,} | acknowledged: {lines.ack_date.notna().mean():.0%}")
+      f"date changes: {len(changes):,} | acknowledged: {lines.ack_date.notna().mean():.1%}")
+if lines.ack_date.notna().mean() < 0.01:
+    print("NOTE: almost no order acknowledgements found. Expected dates then come from EKET, and the "
+          "acknowledgement features add nothing. See the confirmation types printed above.")
 
 # COMMAND ----------
 
@@ -1278,7 +1323,7 @@ lines.loc[~lines.commodity.isin(top_groups), "commodity"] = "OTHER"
 lines["complexity"] = lines.groupby("commodity").unit_cost.rank(pct=True).fillna(0.5)
 created = lines.matnr.map(mat.drop_duplicates("matnr").set_index("matnr").ersda)
 lines["is_new_part"] = ((lines.created_date - created).dt.days < 365).astype(int)
-n_vendors = info.groupby("matnr").lifnr.nunique().reindex(lines.matnr).to_numpy()
+n_vendors = vendor_count.set_index("matnr").n.reindex(lines.matnr).to_numpy(dtype=float)
 n_vendors = np.where(np.isnan(n_vendors), lines.matnr.map(lines.groupby("matnr").lifnr.nunique()), n_vendors)
 lines["single_source"] = (n_vendors <= 1).astype(int)
 lines["region"] = lines.lifnr.map(vendors.drop_duplicates("lifnr").set_index("lifnr").land1).fillna("NA")
@@ -1298,7 +1343,7 @@ erp.loc[erp.ack_date > AS_OF, "ack_date"] = pd.NaT
 erp = erp[erp.created_date <= AS_OF]
 erp_changes = changes[(changes.change_date <= AS_OF) & changes.po_line_id.isin(erp.po_line_id)]
 print(f"ERP view on {AS_OF.date()}: {len(erp):,} lines, {erp.received_date.isna().sum():,} open")
-display(erp.head(20))
+show(erp.head(20))
 
 # COMMAND ----------
 
@@ -1327,19 +1372,23 @@ if train.empty or test.empty or test.is_late.nunique() < 2:
 if len(train) < 5_000 or len(test) < 1_000:
     print("WARNING: little data for a reliable test - widen lookback_years or the plant list.")
 
+started = time.time()
+print("training the test models ...", flush=True)
 models = tpm.fit_models(train)
+print(f"  done after {time.time() - started:.0f} s; now error calibration and earlier quarters", flush=True)
 widen, _ = tpm.heldout_errors(snaps, test_start, windows=1)
 metrics, coverage, calib, importance = tpm.evaluate(train, test, models, widen)
 print(f"P10-P90 coverage on test: {coverage:.1%} (target 80%)")
-display(metrics)
+show(metrics)
 rolling = tpm.rolling_po_backtest(snaps, AS_OF)
-display(rolling)
-display(calib.reset_index().astype({"bucket": str}))
-display(importance.rename("share").reset_index().rename(columns={"index": "feature"}))
+show(rolling)
+show(calib.reset_index().astype({"bucket": str}))
+show(importance.rename("share").reset_index().rename(columns={"index": "feature"}))
 
 # COMMAND ----------
 
 # Final model on all mature history, then score every line open on AS_OF
+print(f"training the final models ... ({time.time() - started:.0f} s so far)", flush=True)
 final = tpm.fit_models(tpm.mature(snaps, AS_OF))
 final_widen, resid = tpm.heldout_errors(snaps, AS_OF)          # errors are reused by the simulation
 
@@ -1354,7 +1403,7 @@ scored = scored[SCORE_COLS].sort_values("p_late", ascending=False).reset_index(d
 for c in ["region", "commodity"]:
     scored[c] = scored[c].astype(str)
 print(f"scored {len(scored):,} open PO lines")
-display(scored.head(25))
+show(scored.head(25))
 
 # COMMAND ----------
 
@@ -1473,8 +1522,8 @@ else:
     print(f"upcoming builds at risk (P(clear) < 50%): {(upcoming.p_clear_to_build < 0.5).sum()} of {len(upcoming)} | "
           f"already past kit date: {len(build_risk) - len(upcoming)} | "
           f"revenue at risk: ${build_risk.revenue_at_risk_musd.sum():,.1f}M")
-    display(build_risk.sort_values("revenue_at_risk_musd", ascending=False).head(25))
-    display(expedite.head(25))
+    show(build_risk.sort_values("revenue_at_risk_musd", ascending=False).head(25))
+    show(expedite.head(25))
 
 # COMMAND ----------
 
@@ -1482,16 +1531,6 @@ else:
 # MAGIC ## 6. Save results (Delta tables)
 
 # COMMAND ----------
-
-
-def to_spark(pdf):
-    """pandas -> Spark with Delta-safe column names (no spaces or %)."""
-    pdf = pdf.copy()
-    pdf.columns = [re.sub(r"[^0-9a-zA-Z_]+", "_", str(c)).strip("_").lower() for c in pdf.columns]
-    for c in pdf.columns:
-        if pdf[c].dtype == object or str(pdf[c].dtype) == "category":
-            pdf[c] = pdf[c].astype(str)
-    return spark.createDataFrame(pdf)
 
 
 run_meta = dict(as_of_date=str(AS_OF.date()), sap_schema=SRC, plants=",".join(PLANTS) or "all")
@@ -1531,7 +1570,7 @@ if OUT:
     cutoff = AS_OF - pd.Timedelta(days=config.LABEL_MATURITY_DAYS)
     past = to_pd(spark.table(f"{OUT}.po_risk_scores")
                  .filter((F.col("as_of_date") < str(AS_OF.date())) & (F.col("plants") == run_meta["plants"])
-                         & (F.col("confirmed_date_asof") <= F.lit(str(cutoff.date())).cast("timestamp")))
+                         & (F.col("confirmed_date_asof") <= F.lit(cutoff.date())))
                  .select("as_of_date", "po_line_id", "confirmed_date_asof", "p_late", "slip_p10", "slip_p50", "slip_p90"))
     past = past.merge(erp[["po_line_id", "received_date"]], on="po_line_id")
     if past.empty:
@@ -1545,7 +1584,7 @@ if OUT:
         ).groupby("as_of_date").agg(lines=("po_line_id", "size"), mae_model=("err_model", "mean"),
                                     mae_confirmed_date=("err_confirmed", "mean"), predicted_late=("p_late", "mean"),
                                     actual_late=("late", "mean"), coverage=("covered", "mean")).reset_index()
-        display(monitoring)
+        show(monitoring)
         (to_spark(monitoring.assign(checked_on=str(AS_OF.date()), plants=run_meta["plants"])).write.format("delta")
          .mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{OUT}.po_model_monitoring"))
 
