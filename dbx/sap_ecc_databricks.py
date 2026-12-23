@@ -622,6 +622,9 @@ widen, _ = tpm.heldout_errors(snaps, test_start, windows=1)
 metrics, coverage, calib, importance = tpm.evaluate(train, test, models, widen)
 print(f"P10-P90 coverage on test: {coverage:.1%} (target 80%)")
 show(metrics)
+timing = tpm.evaluate_by_timing(train, test, models, widen)
+print("Same test split by due date. Judge the model on 'not yet due': overdue lines are late for certain.")
+show(timing)
 rolling = tpm.rolling_po_backtest(snaps, AS_OF)
 show(rolling)
 show(calib.reset_index().astype({"bucket": str}))
@@ -696,6 +699,12 @@ else:
               .groupby(["aufnr", "part_id"], as_index=False).qty.sum().rename(columns={"aufnr": "build_id"}))
     demand = demand.merge(horizon[["build_id", "kit_date"]], on="build_id")
     horizon = horizon[horizon.build_id.isin(demand.build_id)].reset_index(drop=True)
+    print(f"production orders loaded: {builds.build_id.nunique():,} | in the {HORIZON_WEEKS}-week window with purchased parts: "
+          f"{len(horizon):,} | of those with a tool value above 0: {(horizon.tool_value_musd > 0).sum():,}")
+    if len(horizon) and (horizon.tool_value_musd > 0).mean() < 0.5:
+        print(f"NOTE: most builds have no value, so revenue at risk is understated. Plant currency: "
+              f"{sorted(set(val_currency.dropna()))}. Add missing rates to fx_to_usd; if the rates are there, "
+              "the tool has no price in MBEW.")
     on_hand = (stock.assign(part_id=stock.matnr + "|" + stock.werks).groupby("part_id").labst.sum())
 
     # Default vendor per part: fixed source (EORD-FLIFN) valid on AS_OF > most recent PO vendor
@@ -775,6 +784,7 @@ else:
 # COMMAND ----------
 
 
+PLANTS = [PLANTS] if isinstance(PLANTS, str) else list(PLANTS)      # also accept PLANTS = "4070"
 run_meta = dict(as_of_date=str(AS_OF.date()), sap_schema=SRC, plants=",".join(PLANTS) or "all")
 outputs = {
     "po_risk_scores": scored,
@@ -782,6 +792,7 @@ outputs = {
     "expedite_list": expedite,
     "po_model_metrics": metrics.assign(p10_p90_coverage=coverage),
     "po_model_backtest": rolling,
+    "po_model_by_timing": timing,
 }
 if OUT:
     for name, pdf in outputs.items():

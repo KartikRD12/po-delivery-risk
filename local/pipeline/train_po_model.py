@@ -178,6 +178,37 @@ def evaluate(train, test, models, widen):
     return metrics, coverage, calib, imp
 
 
+def evaluate_by_timing(train, test, models, widen):
+    """The same test, split by how far away the due date was when the prediction was made.
+
+    A line already more than LATE_THRESHOLD_DAYS overdue is late for certain, so it makes any score
+    look good. "Not yet due" is the fair test: those are the lines a buyer can still act on.
+    "MAE trust date" assumes an overdue line arrives today at the earliest."""
+    p = predict(models, test, widen)
+    sup_late = train.groupby("supplier_id", observed=True).is_late.mean()
+    base = test.supplier_id.map(sup_late).astype(float).fillna(train.is_late.mean())
+    due, y, slip = test.days_to_confirmed_due, test.is_late.astype(int), test.slip_vs_confirmed
+    trust = (-due).clip(lower=0)
+    groups = {"all lines": due.notna(), f"already > {LATE_THRESHOLD_DAYS} days overdue": due < -LATE_THRESHOLD_DAYS,
+              "not yet due": due >= 0, "due in 0-30 days": due.between(0, 30),
+              "due in 31-90 days": due.between(31, 90), "due in > 90 days": due > 90}
+    rows = []
+    for name, g in groups.items():
+        if not g.any():
+            continue
+        err = (slip[g] - p.slip_p50[g]).abs()
+        r = {"group": name, "test rows": int(g.sum()), "share": g.mean(), "late rate": y[g].mean(),
+             "MAE trust date": (slip[g] - trust[g]).abs().mean(), "MAE model": err.mean(),
+             "median error model": err.median(), "AUC supplier avg": np.nan, "AUC model": np.nan,
+             "precision top10%": np.nan,
+             "P10-P90 coverage": ((slip[g] >= p.slip_p10[g]) & (slip[g] <= p.slip_p90[g])).mean()}
+        if y[g].nunique() == 2:
+            r.update({"AUC supplier avg": roc_auc_score(y[g], base[g]), "AUC model": roc_auc_score(y[g], p.p_late[g]),
+                      "precision top10%": precision_recall_at_top(y[g], p.p_late[g])[0]})
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
 def main():
     po, ch = load_erp()
     dates = pd.date_range("2023-04-03", TODAY, freq="W-MON")
@@ -194,6 +225,7 @@ def main():
     widen, _ = heldout_errors(snaps, TEST_START, windows=1)
     metrics, coverage, calib, imp = evaluate(train, test, models, widen)
     print(metrics.round(3).to_string(index=False))
+    print(evaluate_by_timing(train, test, models, widen).round(3).to_string(index=False))
     print(f"    P10-P90 coverage: raw {raw_cov:.1%} -> conformal (+/-{widen:.1f}d) {coverage:.1%} (target 80%)")
 
     # --- final model: all labeled history, labels as known today ---

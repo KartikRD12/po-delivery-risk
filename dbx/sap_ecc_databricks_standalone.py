@@ -516,6 +516,37 @@ def evaluate(train, test, models, widen):
     return metrics, coverage, calib, imp
 
 
+def evaluate_by_timing(train, test, models, widen):
+    """The same test, split by how far away the due date was when the prediction was made.
+
+    A line already more than LATE_THRESHOLD_DAYS overdue is late for certain, so it makes any score
+    look good. "Not yet due" is the fair test: those are the lines a buyer can still act on.
+    "MAE trust date" assumes an overdue line arrives today at the earliest."""
+    p = predict(models, test, widen)
+    sup_late = train.groupby("supplier_id", observed=True).is_late.mean()
+    base = test.supplier_id.map(sup_late).astype(float).fillna(train.is_late.mean())
+    due, y, slip = test.days_to_confirmed_due, test.is_late.astype(int), test.slip_vs_confirmed
+    trust = (-due).clip(lower=0)
+    groups = {"all lines": due.notna(), f"already > {LATE_THRESHOLD_DAYS} days overdue": due < -LATE_THRESHOLD_DAYS,
+              "not yet due": due >= 0, "due in 0-30 days": due.between(0, 30),
+              "due in 31-90 days": due.between(31, 90), "due in > 90 days": due > 90}
+    rows = []
+    for name, g in groups.items():
+        if not g.any():
+            continue
+        err = (slip[g] - p.slip_p50[g]).abs()
+        r = {"group": name, "test rows": int(g.sum()), "share": g.mean(), "late rate": y[g].mean(),
+             "MAE trust date": (slip[g] - trust[g]).abs().mean(), "MAE model": err.mean(),
+             "median error model": err.median(), "AUC supplier avg": np.nan, "AUC model": np.nan,
+             "precision top10%": np.nan,
+             "P10-P90 coverage": ((slip[g] >= p.slip_p10[g]) & (slip[g] <= p.slip_p90[g])).mean()}
+        if y[g].nunique() == 2:
+            r.update({"AUC supplier avg": roc_auc_score(y[g], base[g]), "AUC model": roc_auc_score(y[g], p.p_late[g]),
+                      "precision top10%": precision_recall_at_top(y[g], p.p_late[g])[0]})
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
 def main():
     po, ch = load_erp()
     dates = pd.date_range("2023-04-03", TODAY, freq="W-MON")
@@ -532,6 +563,7 @@ def main():
     widen, _ = heldout_errors(snaps, TEST_START, windows=1)
     metrics, coverage, calib, imp = evaluate(train, test, models, widen)
     print(metrics.round(3).to_string(index=False))
+    print(evaluate_by_timing(train, test, models, widen).round(3).to_string(index=False))
     print(f"    P10-P90 coverage: raw {raw_cov:.1%} -> conformal (+/-{widen:.1f}d) {coverage:.1%} (target 80%)")
 
     # --- final model: all labeled history, labels as known today ---
@@ -1380,6 +1412,9 @@ widen, _ = tpm.heldout_errors(snaps, test_start, windows=1)
 metrics, coverage, calib, importance = tpm.evaluate(train, test, models, widen)
 print(f"P10-P90 coverage on test: {coverage:.1%} (target 80%)")
 show(metrics)
+timing = tpm.evaluate_by_timing(train, test, models, widen)
+print("Same test split by due date. Judge the model on 'not yet due': overdue lines are late for certain.")
+show(timing)
 rolling = tpm.rolling_po_backtest(snaps, AS_OF)
 show(rolling)
 show(calib.reset_index().astype({"bucket": str}))
@@ -1454,6 +1489,12 @@ else:
               .groupby(["aufnr", "part_id"], as_index=False).qty.sum().rename(columns={"aufnr": "build_id"}))
     demand = demand.merge(horizon[["build_id", "kit_date"]], on="build_id")
     horizon = horizon[horizon.build_id.isin(demand.build_id)].reset_index(drop=True)
+    print(f"production orders loaded: {builds.build_id.nunique():,} | in the {HORIZON_WEEKS}-week window with purchased parts: "
+          f"{len(horizon):,} | of those with a tool value above 0: {(horizon.tool_value_musd > 0).sum():,}")
+    if len(horizon) and (horizon.tool_value_musd > 0).mean() < 0.5:
+        print(f"NOTE: most builds have no value, so revenue at risk is understated. Plant currency: "
+              f"{sorted(set(val_currency.dropna()))}. Add missing rates to fx_to_usd; if the rates are there, "
+              "the tool has no price in MBEW.")
     on_hand = (stock.assign(part_id=stock.matnr + "|" + stock.werks).groupby("part_id").labst.sum())
 
     # Default vendor per part: fixed source (EORD-FLIFN) valid on AS_OF > most recent PO vendor
@@ -1533,6 +1574,7 @@ else:
 # COMMAND ----------
 
 
+PLANTS = [PLANTS] if isinstance(PLANTS, str) else list(PLANTS)      # also accept PLANTS = "4070"
 run_meta = dict(as_of_date=str(AS_OF.date()), sap_schema=SRC, plants=",".join(PLANTS) or "all")
 outputs = {
     "po_risk_scores": scored,
@@ -1540,6 +1582,7 @@ outputs = {
     "expedite_list": expedite,
     "po_model_metrics": metrics.assign(p10_p90_coverage=coverage),
     "po_model_backtest": rolling,
+    "po_model_by_timing": timing,
 }
 if OUT:
     for name, pdf in outputs.items():
