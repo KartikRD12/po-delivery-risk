@@ -278,13 +278,16 @@ changes_sp = (cdpos.join(cdhdr, ["objectclas", "objectid", "changenr"])
               .join(po_items.select("ebeln", "ebelp"), ["ebeln", "ebelp"], "left_semi"))
 
 # --- Production orders (builds) and their open component requirements, planning window only ----------
-aufk = plant_filter(sap("AUFK", ["aufnr", "autyp", "werks", "loekz"])
-                    .filter((F.col("autyp") == "10") & blank("loekz")))
+# Not a build any more: deleted, technically completed (IDAT2 filled) or fully delivered orders
+aufk = plant_filter(sap("AUFK", ["aufnr", "autyp", "werks", "loekz", "idat2?"], dates=["idat2"])
+                    .filter((F.col("autyp") == "10") & blank("loekz")
+                            & (F.col("idat2").isNull() | (F.col("idat2") > F.lit(AS_OF.date()))))).drop("idat2")
 kit_lead = pd.Timedelta(days=config.KITTING_LEAD_DAYS)
 afko = (sap("AFKO", ["aufnr", "gstrp"], dates=["gstrp"])
         .filter(F.col("gstrp").between(F.lit((AS_OF - pd.Timedelta(days=60) + kit_lead).date()),
                                        F.lit((AS_OF + pd.Timedelta(weeks=HORIZON_WEEKS) + kit_lead).date()))))
-afpo = sap("AFPO", ["aufnr", "matnr", "psmng", "elikz"], numbers=["psmng"]).filter(blank("elikz"))
+afpo = (sap("AFPO", ["aufnr", "matnr", "psmng", "elikz", "wemng?"], numbers=["psmng", "wemng"])
+        .filter(blank("elikz") & (F.coalesce("wemng", F.lit(0.0)) < F.col("psmng"))))
 orders_sp = (aufk.join(afko, "aufnr").join(afpo, "aufnr")
              .select("aufnr", "werks", "gstrp", F.col("matnr").alias("tool_matnr"), "psmng"))
 resb = (sap("RESB", ["aufnr", "matnr", "werks", "bdmng", "enmng", "xloek", "kzear",
@@ -311,7 +314,8 @@ if PLANTS:
 # Only needed for the build simulation
 mard = plant_filter(sap("MARD", ["matnr", "werks", "labst"], numbers=["labst"])).join(
     resb.select("matnr").distinct(), "matnr", "left_semi")
-mbew = sap("MBEW", ["matnr", "bwkey", "vprsv", "verpr", "stprs", "peinh"], numbers=["verpr", "stprs", "peinh"]).join(
+mbew = plant_filter(sap("MBEW", ["matnr", "bwkey", "vprsv", "verpr", "stprs", "peinh"],
+                        numbers=["verpr", "stprs", "peinh"]), "bwkey").join(
     orders_sp.select(F.col("tool_matnr").alias("matnr")).distinct(), "matnr", "left_semi")
 eord = plant_filter(sap("EORD", ["matnr", "werks", "lifnr", "flifn", "vdatu", "bdatu"], dates=["vdatu", "bdatu"])).join(
     resb.select("matnr").distinct(), "matnr", "left_semi")
@@ -703,8 +707,8 @@ else:
           f"{len(horizon):,} | of those with a tool value above 0: {(horizon.tool_value_musd > 0).sum():,}")
     if len(horizon) and (horizon.tool_value_musd > 0).mean() < 0.5:
         print(f"NOTE: most builds have no value, so revenue at risk is understated. Plant currency: "
-              f"{sorted(set(val_currency.dropna()))}. Add missing rates to fx_to_usd; if the rates are there, "
-              "the tool has no price in MBEW.")
+              f"{sorted(set(val_currency.dropna()))}. If a warning above says its rate is missing, add it to "
+              "fx_to_usd; otherwise these products have no price in MBEW.")
     on_hand = (stock.assign(part_id=stock.matnr + "|" + stock.werks).groupby("part_id").labst.sum())
 
     # Default vendor per part: fixed source (EORD-FLIFN) valid on AS_OF > most recent PO vendor
@@ -748,6 +752,22 @@ else:
     supply["supplier_id"] = supply.supplier_id.fillna("UNKNOWN")
     print(f"horizon builds: {len(horizon)} | requirement rows: {len(demand):,} | supply lines: {len(supply):,} "
           f"({(supply.kind == 'open PO').sum():,} open POs, {(supply.kind != 'open PO').sum():,} not yet ordered)")
+
+    # Where do the parts for upcoming builds come from? Explains the result: many "not ordered" or
+    # overdue parts mean the builds really look blocked in SAP (or stock is kept where MARD does not show it)
+    soon = demand[demand.kit_date > AS_OF].sort_values(["part_id", "kit_date", "build_id"])
+    earlier = demand[demand.kit_date <= AS_OF].groupby("part_id").qty.sum()
+    need_by = soon.groupby("part_id").qty.cumsum() + soon.part_id.map(earlier).fillna(0)
+    have = soon.part_id.map(on_hand).fillna(0)
+    on_time = have + soon.part_id.map(open_po[open_po.confirmed_date_asof >= AS_OF].groupby("part_id").qty.sum()).fillna(0)
+    any_po = have + soon.part_id.map(open_po.groupby("part_id").qty.sum()).fillna(0)
+    source = np.select([need_by <= have + 1e-6, need_by <= on_time + 1e-6, need_by <= any_po + 1e-6],
+                       ["1 in stock", "2 on a PO not yet due", "3 needs a PO that is overdue"], "4 not ordered")
+    source = soon.assign(source=source)
+    where_from = source.groupby("source").agg(requirements=("qty", "size"), builds=("build_id", "nunique")).reset_index()
+    where_from["share_of_requirements"] = where_from.requirements / max(len(source), 1)
+    print("Where the parts of upcoming builds come from:")
+    show(where_from)
 
     rng = np.random.default_rng(config.SEED)
     cells = len(supply) + len(demand)

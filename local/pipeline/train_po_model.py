@@ -192,6 +192,9 @@ def evaluate_by_timing(train, test, models, widen):
     groups = {"all lines": due.notna(), f"already > {LATE_THRESHOLD_DAYS} days overdue": due < -LATE_THRESHOLD_DAYS,
               "not yet due": due >= 0, "due in 0-30 days": due.between(0, 30),
               "due in 31-90 days": due.between(31, 90), "due in > 90 days": due > 90}
+    transfer = test.supplier_id.astype(str).str.startswith("PLANT-")     # SAP stock transfers between own plants
+    if transfer.any():
+        groups["not yet due, outside suppliers only"] = (due >= 0) & ~transfer
     rows = []
     for name, g in groups.items():
         if not g.any():
