@@ -36,7 +36,8 @@ SELECT mandt AS client, count(*) AS purchase_orders FROM prd.rd_ecc.ekko GROUP B
 
 -- SAP dates arrive as 'YYYYMMDD' text or as real dates; '00000000' becomes NULL
 CREATE OR REPLACE TEMPORARY FUNCTION sap_date(d STRING) RETURNS DATE
-RETURN CAST(try_to_timestamp(regexp_replace(left(trim(d), 10), '-', ''), 'yyyyMMdd') AS DATE);
+RETURN CAST(CASE WHEN left(replace(left(trim(d), 10), '-', ''), 8) RLIKE '^[0-9]{8}$'
+            THEN try_to_timestamp(left(replace(left(trim(d), 10), '-', ''), 8), 'yyyyMMdd') END AS DATE);
 
 -- COMMAND ----------
 

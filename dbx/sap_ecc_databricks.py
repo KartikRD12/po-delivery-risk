@@ -199,9 +199,10 @@ def sap(table, cols, dates=(), numbers=()):
     for c in dates:
         if isinstance(df.schema[c].dataType, (T.DateType, T.TimestampType)):
             df = df.withColumn(c, F.to_date(c))
-        else:  # 'YYYYMMDD' text; '00000000' and junk become null
+        else:  # 'YYYYMMDD' or 'YYYY-MM-DD' text; '00000000' and any other text become null
+            text = f"left(replace(left(trim(cast(`{c}` as string)), 10), '-', ''), 8)"
             df = df.withColumn(c, F.to_date(F.expr(
-                f"try_to_timestamp(trim(cast(`{c}` as string)), 'yyyyMMdd')")))
+                f"if({text} rlike '^[0-9]{{8}}$', try_to_timestamp({text}, 'yyyyMMdd'), null)")))
         # pandas cannot hold 31.12.9999 ("valid forever"); very early dates are placeholders
         df = df.withColumn(c, F.when(F.col(c) > "2200-12-31", F.to_date(F.lit("2200-12-31")))
                            .when(F.col(c) >= "1900-01-02", F.col(c)))
@@ -907,6 +908,10 @@ else:
     supply["supplier_id"] = supply.supplier_id.fillna("UNKNOWN")
     print(f"horizon builds: {len(horizon)} | requirement rows: {len(demand):,} | supply lines: {len(supply):,} "
           f"({(supply.kind == 'open PO').sum():,} open POs, {(supply.kind != 'open PO').sum():,} not yet ordered)")
+    far = (open_supply.confirmed_date_asof > AS_OF + pd.DateOffset(years=2)).sum()
+    if far:
+        print(f"NOTE: {far:,} of these open POs are due more than 2 years from now. If that is only a placeholder date in SAP, "
+              "the builds that wait for them look blocked but may not be.")
 
     # Where do the parts for upcoming builds come from? Explains the result: many "not ordered" or
     # overdue parts mean the builds really look blocked in SAP (or stock is kept where MARD does not show it)

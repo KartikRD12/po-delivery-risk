@@ -169,6 +169,10 @@ def snapshot(po, ch, asof, backlog_history):
     return s
 
 
+# Limits for one delivery in the supplier, part and market averages (days early / late). Without them a single
+# placeholder date in the ERP, such as 31 Dec 2030, would count as "years early" and distort the average.
+HIST_SLIP_LIMITS = (-90, 365)
+
 MODEL_COLUMNS = ["po_line_id", "build_id", "part_id", "supplier_id", "qty", "open_qty", "need_date", "received_date",
                  "snapshot_date", "confirmed_date_asof", "slip_vs_confirmed", "is_late"]
 
@@ -177,6 +181,7 @@ def build_snapshots(po, ch, dates, keep_share=1.0, compact=False):
     """One block of rows per date. For large data: keep_share < 1 keeps a fixed random share of the PO
     lines (features are still computed from all lines, and the last date stays complete), and compact
     drops columns the model does not need and stores numbers as 32-bit."""
+    po = po.assign(hist_slip=po.hist_slip.clip(*HIST_SLIP_LIMITS))
     backlog_history, frames = [], []
     for d in dates:
         s = snapshot(po, ch, d, backlog_history)

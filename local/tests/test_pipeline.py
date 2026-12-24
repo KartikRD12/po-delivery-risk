@@ -126,6 +126,17 @@ def test_part_needed_later_in_the_build_does_not_block_the_start():
     assert list(delay[:, 0]) == [0, 3, 4]
 
 
+def test_placeholder_dates_do_not_distort_the_averages():
+    """A few parts "due" on 31 Dec 2030 that arrived long ago must not make their supplier look years early."""
+    po, ch = tiny_po()
+    normal = features.build_snapshots(po, ch, [D("2024-12-02")])
+    po.loc[po.index[:3], "original_promise"] = D("2030-12-31")
+    po["hist_slip"] = (po.received_date - po.original_promise).dt.days
+    odd = features.build_snapshots(po, ch, [D("2024-12-02")])
+    assert odd.network_slip_90d.min() > normal.network_slip_90d.min() - 10
+    assert (odd.sup_mean_slip_365d - normal.sup_mean_slip_365d).abs().max() < 10
+
+
 def test_shipping_notices_count_only_from_the_day_they_are_known():
     """SAP data has shipping notices: one for part of the line on 5 May, the rest on 2 June."""
     po = pd.DataFrame({"po_line_id": ["L"], "part_id": "P", "supplier_id": "S", "created_date": D("2025-04-01"),

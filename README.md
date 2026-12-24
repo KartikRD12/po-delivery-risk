@@ -26,7 +26,7 @@ local/                      runs anywhere (laptop, Colab) on synthetic data
     clear_to_build.py       step 4: Monte Carlo clear-to-build, expedite list, backtest vs simple rules
     rolling_backtest.py     step 5: repeats the whole backtest from 6 different dates
     report.py               step 6: writes outputs/results.md
-  tests/                    fast checks: no future leakage, allocation, need dates, revenue attribution, fair baseline
+  tests/                    fast checks: no future leakage, allocation, need dates, revenue attribution, placeholder dates
   outputs/results.md        latest results
 dbx/                        Databricks
   sap_ecc_databricks.py     notebook: SAP ECC (rd_ecc) -> model -> simulation -> Delta tables + MLflow
@@ -87,6 +87,8 @@ All four models are logged to MLflow. Things to know before trusting the numbers
   sales order of the finished tool for real revenue at risk.
 - **A PO line is done when its full quantity is here.** Shipped in part: the rest is still due on the acknowledged
   or requested date. More shipping notices than ordered: the newest ones count.
+- **Placeholder dates** (a PO "due" in 2030) cannot distort the supplier averages: one delivery counts as at most 90 days
+  early or 365 days late there. Builds that wait for such an open PO look blocked; the notebook prints how many there are.
 - **Do not read a late rate from the model tables.** They count a line once per week it is open, so late lines count
   many times. `po_on_time` counts each line once; compare it with your own on-time report.
 - **Planning assumptions** in `config.py` need a check by your planners: late = more than 7 days, parts needed 7 days
