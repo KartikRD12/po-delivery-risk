@@ -26,13 +26,14 @@ local/                      runs anywhere (laptop, Colab) on synthetic data
     clear_to_build.py       step 4: Monte Carlo clear-to-build, expedite list, backtest vs simple rules
     rolling_backtest.py     step 5: repeats the whole backtest from 6 different dates
     report.py               step 6: writes outputs/results.md
-  tests/                    fast checks: no future leakage, allocation, revenue attribution
+  tests/                    fast checks: no future leakage, allocation, need dates, revenue attribution, fair baseline
   outputs/results.md        latest results
 dbx/                        Databricks
   sap_ecc_databricks.py     notebook: SAP ECC (rd_ecc) -> model -> simulation -> Delta tables + MLflow
   sap_ecc_databricks_standalone.py   same notebook in ONE file: paste it into any notebook (generated)
   build_standalone.py       rebuilds the standalone file after a code change
   sap_ecc_extract.sql       SQL only: the same SAP data as clean views, without the model
+  run_this.sql, run_this_2.sql   two short read-only checks: who delivers the parts, and why builds look blocked
 docs/
   PO_Delivery_Risk_Overview.pptx   9-slide overview deck
 ```
@@ -50,9 +51,19 @@ python -m pytest tests -q  # a few seconds
 
 1. Add this repo as a Databricks **Git folder** (keep the whole repo: the notebook imports `local/pipeline/`).
 2. Open `dbx/sap_ecc_databricks.py`, attach a cluster (serverless, or single user with Databricks Runtime ML 15.4 LTS or newer).
-3. Set the widgets (`sap_schema` = `prd.rd_ecc`, `output_schema`, `plants`, ...) and **Run all**.
+3. Set the widgets and **Run all**.
 
 Without a Git folder: paste all of `dbx/sap_ecc_databricks_standalone.py` into one notebook cell and run it.
+
+| Setting | Meaning |
+|---|---|
+| `sap_schema`, `sap_client` | where the SAP copy is (`prd.rd_ecc`), and the client if there is more than one |
+| `plants` | plants to read; start with one |
+| `output_schema` | your own schema for the results; blank = only show them |
+| `fx_to_usd` | rates such as `EUR:1.08,SGD:0.74`; amounts without a rate are left out |
+| `max_training_rows` | lower it if the notebook runs out of memory (500,000 is enough for one plant) |
+| `confirmation_types` | EKES types to use: `AB` order acknowledgement, `LA` shipping notice |
+| `lookback_years`, `horizon_weeks`, `n_sims`, `dead_po_days`, `as_of_date`, `simulate_builds` | see the label of each widget |
 
 It reads EKKO, EKPO, EKET, EKES, EKBE, CDHDR, CDPOS, LFA1, MARA, MARC, MARD, MBEW, EINA, EINE,
 EORD, AUFK, AFKO, AFPO and RESB, plus T001K, T001 and TCURX for currencies if available. It writes
@@ -60,9 +71,11 @@ Delta tables and keeps every run by `as_of_date` (a re-run replaces only its own
 
 | Table | Content |
 |---|---|
+| `po_on_time` | how late deliveries really are, every PO line counted once |
 | `po_risk_scores` | every open PO line: P(late), delay range, reasons |
-| `build_risk`, `expedite_list` | clear-to-build result per order, blocking parts |
+| `build_risk`, `expedite_list` | clear-to-build result per order, blocking parts, value **at cost** |
 | `po_model_metrics`, `po_model_backtest` | test scores, latest quarter and earlier quarters |
+| `po_model_by_timing` | the same test split by due date: judge the model on "not yet due" |
 | `po_model_monitoring` | earlier predictions compared with the goods receipts that followed |
 
 All four models are logged to MLflow. Things to know before trusting the numbers:
@@ -70,9 +83,18 @@ All four models are logged to MLflow. Things to know before trusting the numbers
 - **Past as-of dates work for the PO model only.** SAP overwrites stock (MARD), requirements (RESB) and
   orders, so clear-to-build is skipped for past dates. To backtest it, start keeping daily copies now.
 - **Set `fx_to_usd`** if you buy or value stock in other currencies. Amounts without a rate are left out.
-- **Tool value is the valuation price (cost), not the selling price.** Join the sales order for real revenue.
-- Tested on Spark 3.5 + Delta + pandas 1.5 with SAP-shaped synthetic tables, including partial receipts,
-  reversals, returns, order units, yen prices and stock transfers. **Not yet run on real SAP data.**
+- **Values are cost (MBEW), not revenue**, and sub-assemblies count again in the order they go into. Join the
+  sales order of the finished tool for real revenue at risk.
+- **A PO line is done when its full quantity is here.** Shipped in part: the rest is still due on the acknowledged
+  or requested date. More shipping notices than ordered: the newest ones count.
+- **Do not read a late rate from the model tables.** They count a line once per week it is open, so late lines count
+  many times. `po_on_time` counts each line once; compare it with your own on-time report.
+- **Planning assumptions** in `config.py` need a check by your planners: late = more than 7 days, parts needed 7 days
+  before their requirement date, 28 days buffer for parts still to be ordered, 21 days from build start to shipment.
+- **Status:** tested on Spark 3.5 and 4 with SAP-shaped synthetic tables (part shipments, replaced and deleted notices,
+  reversals, returns, order units, yen prices, stock transfers) and against an independent calculation on random
+  orders. The first runs on real SAP data worked technically; their scores came from a version that got part
+  shipments wrong, so take the numbers from a run with the current version.
 
 ---
 
@@ -155,7 +177,7 @@ This gives 119 weekly snapshots and about 370k rows.
 
 | Approach | MAE days | AUC (late) | Precision in top 10% |
 |---|---|---|---|
-| A: trust supplier confirmed date | 8.77 | n/a | n/a |
+| A: trust supplier confirmed date (overdue = arrives today) | 8.52 | n/a | n/a |
 | B: supplier historical average | 6.31 | 0.71 | 74% |
 | **ML model** | **5.21** | **0.82** | **96%** |
 
@@ -233,7 +255,7 @@ then compare expedite spend and build slips after 1–2 quarters.
 | Demo table | SAP source |
 |---|---|
 | `erp_po_lines` | EKKO / EKPO / EKET (schedule lines), EKBE (goods receipts) |
-| `erp_po_changes` | CDHDR / CDPOS change documents on EKET-EINDT, EKES confirmations |
+| `erp_po_changes` | CDHDR / CDPOS change documents on EKET-EINDT and LIKP-LFDAT, EKES confirmations and shipping notices |
 | `erp_parts`, `erp_suppliers` | MARA / MARC, LFA1 |
 | `erp_bom`, `erp_builds` | STPO / STKO, production or planned orders (AFKO / PLAF), MRP pegging |
 

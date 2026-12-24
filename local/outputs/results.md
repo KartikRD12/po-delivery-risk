@@ -11,7 +11,7 @@ Target = days the part arrives after the supplier's confirmed date known on that
 
 | approach | MAE days | AUC late | precision top10% | recall top10% | Brier |
 |---|---|---|---|---|---|
-| Baseline A: trust supplier confirmed date | 8.766 |  |  |  |  |
+| Baseline A: trust confirmed date (overdue = arrives today) | 8.523 |  |  |  |  |
 | Baseline B: supplier historical average | 6.307 | 0.710 | 0.736 | 0.181 | 0.236 |
 | ML model (LightGBM) | 5.208 | 0.819 | 0.955 | 0.234 | 0.169 |
 
@@ -25,10 +25,10 @@ Target = days the part arrives after the supplier's confirmed date known on that
 
 | test quarter | test rows | late rate | MAE confirmed | MAE supplier avg | MAE model | AUC supplier avg | AUC model | precision top10% |
 |---|---|---|---|---|---|---|---|---|
-| 2024-12-16 to 2025-03-10 | 54683 | 0.415 | 9.007 | 6.520 | 5.397 | 0.710 | 0.829 | 0.962 |
-| 2024-09-16 to 2024-12-09 | 37421 | 0.289 | 7.259 | 6.089 | 4.649 | 0.682 | 0.851 | 0.933 |
-| 2024-06-17 to 2024-09-09 | 28904 | 0.209 | 5.712 | 5.693 | 4.370 | 0.636 | 0.772 | 0.751 |
-| 2024-03-18 to 2024-06-10 | 26335 | 0.176 | 5.740 | 6.367 | 4.672 | 0.669 | 0.801 | 0.686 |
+| 2024-12-16 to 2025-03-10 | 54683 | 0.415 | 8.827 | 6.520 | 5.397 | 0.710 | 0.829 | 0.962 |
+| 2024-09-16 to 2024-12-09 | 37421 | 0.289 | 7.147 | 6.089 | 4.649 | 0.682 | 0.851 | 0.933 |
+| 2024-06-17 to 2024-09-09 | 28904 | 0.209 | 5.606 | 5.693 | 4.370 | 0.636 | 0.772 | 0.751 |
+| 2024-03-18 to 2024-06-10 | 26335 | 0.176 | 5.589 | 6.367 | 4.672 | 0.669 | 0.801 | 0.686 |
 
 ### Calibration (does "30% risk" mean 30%?)
 

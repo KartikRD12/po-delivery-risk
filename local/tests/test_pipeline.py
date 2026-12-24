@@ -95,7 +95,7 @@ def test_revenue_is_attributed_to_the_part_that_blocks():
     today = D("2025-07-01")
     horizon = pd.DataFrame({"build_id": ["A"], "kit_date": [D("2025-08-25")], "build_date": [D("2025-09-01")],
                             "tool_value_musd": [10.0]})       # ships 22 Sep: 8 days of slack
-    demand = pd.DataFrame({"build_id": "A", "part_id": ["P1", "P2"], "qty": 1.0})
+    demand = pd.DataFrame({"build_id": "A", "part_id": ["P1", "P2"], "qty": 1.0, "kit_date": D("2025-08-25")})
     parts = pd.DataFrame({"part_id": ["P1", "P2"], "commodity": "X", "supplier_id": "S"})
     kit = 55
     ready = np.array([[kit + 20, 1], [kit + 20, kit + 15], [kit + 2, 1], [1, 1]], dtype=float)
@@ -111,6 +111,42 @@ def test_overdue_build_with_all_parts_is_clear():
     h, _, _ = ctb.summarise_builds(
         pd.DataFrame({"build_id": ["A"], "kit_date": [D("2025-06-20")], "build_date": [D("2025-06-27")],
                       "tool_value_musd": [1.0]}),
-        pd.DataFrame({"build_id": ["A"], "part_id": ["P1"], "qty": [1.0]}), np.zeros((4, 1)),
+        pd.DataFrame({"build_id": ["A"], "part_id": ["P1"], "qty": [1.0], "kit_date": [D("2025-06-20")]}), np.zeros((4, 1)),
         pd.DataFrame({"part_id": ["P1"], "commodity": ["X"], "supplier_id": ["S"]}), D("2025-07-01"))
     assert h.p_clear_to_build[0] == 1.0
+
+
+def test_part_needed_later_in_the_build_does_not_block_the_start():
+    today = D("2025-07-01")
+    horizon = pd.DataFrame({"build_id": ["A"], "kit_date": [D("2025-07-11")], "build_date": [D("2025-07-18")], "tool_value_musd": [1.0]})
+    demand = pd.DataFrame({"build_id": "A", "part_id": ["P1", "P2"], "qty": 1.0, "kit_date": [D("2025-07-11"), D("2025-07-31")]})
+    parts = pd.DataFrame({"part_id": ["P1", "P2"], "commodity": "X", "supplier_id": "S"})
+    ready = np.array([[5, 25], [5, 33], [14, 25]], dtype=float)          # days from today that P1 and P2 arrive
+    h, delay, _ = ctb.summarise_builds(horizon, demand, ready, parts, today)
+    assert list(delay[:, 0]) == [0, 3, 4]
+
+
+def test_shipping_notices_count_only_from_the_day_they_are_known():
+    """SAP data has shipping notices: one for part of the line on 5 May, the rest on 2 June."""
+    po = pd.DataFrame({"po_line_id": ["L"], "part_id": "P", "supplier_id": "S", "created_date": D("2025-04-01"),
+                       "original_promise": D("2025-06-10"), "ack_date": pd.NaT, "received_date": D("2025-06-20"),
+                       "first_ship_date": D("2025-05-05"), "full_ship_date": D("2025-06-02"), "quoted_lead_days": 60.0,
+                       "hist_slip": 10.0, "is_new_part": 0, "single_source": 0, "region": "US", "commodity": "X",
+                       "complexity": 0.5, "log_unit_cost": 1.0, "qty": 1.0, "need_date": D("2025-06-10")})
+    changes = pd.DataFrame({"po_line_id": pd.Series(dtype=str), "change_date": pd.Series(dtype="datetime64[ns]"),
+                            "push_days": pd.Series(dtype=int), "new_confirmed_date": pd.Series(dtype="datetime64[ns]")})
+    s = features.build_snapshots(po, changes, pd.to_datetime(["2025-05-04", "2025-05-05", "2025-06-01", "2025-06-02"]))
+    assert list(s.shipped_stage) == [0, 1, 1, 2]
+
+
+def test_trusting_the_date_never_means_arrival_in_the_past(monkeypatch):
+    """An overdue line cannot arrive before today, so the simple baseline must not be charged for that."""
+    n = 40
+    test = pd.DataFrame({c: 0.0 for c in features.FEATURES}, index=range(n)).assign(
+        supplier_id="S", days_to_confirmed_due=np.where(np.arange(n) < 20, -30, 10), is_late=np.arange(n) % 2,
+        slip_vs_confirmed=np.where(np.arange(n) < 20, 40, 5))
+    for c in features.CATEGORICAL_FEATURES:
+        test[c] = pd.Categorical(["X"] * n)
+    monkeypatch.setitem(tpm.PARAMS, "n_estimators", 5)
+    metrics = tpm.evaluate(test, test, tpm.fit_models(test), 0.0)[0]
+    assert metrics["MAE days"][0] == (10 * 20 + 5 * 20) / n              # 40 late but known 30 of them; 5 late

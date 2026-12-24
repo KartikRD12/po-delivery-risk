@@ -10,7 +10,7 @@
 --   x_po_lines                  PO schedule line               EKKO EKPO EKET EKES EKBE CDHDR CDPOS LFA1
 --   x_confirmations             supplier confirmation          EKES
 --   x_goods_receipts            goods receipt posting          EKBE
---   x_date_changes              change of a delivery date      CDHDR CDPOS
+--   x_date_changes              change of a delivery date      CDHDR CDPOS EKES
 --   x_vendors                   vendor                         LFA1
 --   x_materials                 material + plant               MARA MARC MARD MBEW
 --   x_vendor_lead_times         material + vendor + plant      EINA EINE
@@ -81,8 +81,8 @@ WHERE k.bstyp = 'F' AND is_blank(k.loekz) AND is_blank(p.loekz) AND is_blank(p.r
 -- 2. SCHEDULE LINES (helper): running quantity, used to match receipts and confirmations ---------
 CREATE OR REPLACE TEMPORARY VIEW h_schedule AS
 SELECT s.*,
-       sum(order_qty) OVER (PARTITION BY po_number, po_item ORDER BY schedule_line) AS cum_end,
-       row_number() OVER (PARTITION BY po_number, po_item ORDER BY schedule_line DESC) = 1 AS is_last
+       sum(order_qty) OVER (PARTITION BY po_number, po_item ORDER BY requested_date, schedule_line) AS cum_end,
+       row_number() OVER (PARTITION BY po_number, po_item ORDER BY requested_date DESC, schedule_line DESC) = 1 AS is_last
 FROM (SELECT i.*, lpad(trim(e.etenr), 4, '0') AS schedule_line,
              sap_date(e.eindt) AS requested_date, sap_date(e.slfdt) AS statistical_date,
              try_cast(e.menge AS DOUBLE) AS order_qty
@@ -93,8 +93,10 @@ FROM (SELECT i.*, lpad(trim(e.etenr), 4, '0') AS schedule_line,
 -- COMMAND ----------
 
 -- 3. SUPPLIER CONFIRMATIONS (AB = order acknowledgement, LA = shipping notification) ------------
+-- If your EKES has the column LOEKZ (deleted), add: AND is_blank(c.loekz)
 CREATE OR REPLACE TEMPORARY VIEW x_confirmations AS
 SELECT i.po_number, i.po_item, lpad(trim(c.etens), 4, '0') AS confirmation_no, c.ebtyp AS confirmation_type,
+       CASE WHEN NOT is_blank(c.vbeln) THEN lpad(trim(c.vbeln), 10, '0') END AS inbound_delivery,
        sap_date(c.eindt) AS confirmed_date, sap_date(c.erdat) AS confirmation_created_date,
        try_cast(c.menge AS DOUBLE) AS confirmed_qty, try_cast(c.menge AS DOUBLE) * i.to_base AS confirmed_qty_base
 FROM prd.rd_ecc.ekes c
@@ -114,26 +116,41 @@ WHERE g.vgabe = '1' AND (sap_client = '' OR g.mandt = sap_client);
 
 -- COMMAND ----------
 
--- 5. DELIVERY DATE CHANGES (EKET = requested date, EKES = supplier-confirmed date) ---------------
--- TABKEY = client(3) + PO(10) + item(5) + schedule line or confirmation number(4)
--- The client column is called MANDANT in these two tables.
+-- 5. DELIVERY DATE CHANGES -----------------------------------------------------------------------
+-- EKET = requested date, EKES = supplier-confirmed date, LIKP = date of the inbound delivery behind a
+-- shipping notification. TABKEY = client(3) + PO(10) + item(5) + schedule line or confirmation number(4),
+-- or client(3) + delivery(10). The client column is called MANDANT in these two tables.
 CREATE OR REPLACE TEMPORARY VIEW x_date_changes AS
-SELECT i.po_number, i.po_item, substring(p.tabkey, 19, 4) AS line_or_confirmation_no,
-       p.tabname AS changed_table, sap_date(h.udate) AS change_date, h.changenr AS change_no,
-       sap_date(p.value_old) AS old_date, sap_date(p.value_new) AS new_date,
-       datediff(sap_date(p.value_new), sap_date(p.value_old)) AS days_pushed
-FROM prd.rd_ecc.cdpos p
-JOIN prd.rd_ecc.cdhdr h ON h.objectclas = p.objectclas AND h.objectid = p.objectid AND h.changenr = p.changenr
-                   AND h.mandant = p.mandant
-JOIN h_po_items i ON i.po_number = substring(p.tabkey, 4, 10) AND i.po_item = substring(p.tabkey, 14, 5)
-WHERE p.objectclas = 'EINKBELEG' AND p.tabname IN ('EKET', 'EKES') AND p.fname = 'EINDT'
-  AND sap_date(h.udate) >= hist_start AND (sap_client = '' OR p.mandant = sap_client);
+WITH log AS (
+  SELECT p.tabname, p.tabkey, h.changenr, sap_date(h.udate) AS change_date,
+         sap_date(p.value_old) AS old_date, sap_date(p.value_new) AS new_date
+  FROM prd.rd_ecc.cdpos p
+  JOIN prd.rd_ecc.cdhdr h ON h.objectclas = p.objectclas AND h.objectid = p.objectid AND h.changenr = p.changenr
+                     AND h.mandant = p.mandant
+  WHERE ((p.objectclas = 'EINKBELEG' AND p.tabname IN ('EKET', 'EKES') AND p.fname = 'EINDT')
+      OR (p.objectclas = 'LIEFERUNG' AND p.tabname = 'LIKP' AND p.fname = 'LFDAT'))
+    AND sap_date(h.udate) >= hist_start AND (sap_client = '' OR p.mandant = sap_client)
+)
+SELECT i.po_number, i.po_item, substring(g.tabkey, 19, 4) AS line_or_confirmation_no,
+       g.tabname AS changed_table, g.change_date, g.changenr AS change_no, g.old_date, g.new_date,
+       datediff(g.new_date, g.old_date) AS days_pushed
+FROM log g
+JOIN h_po_items i ON i.po_number = substring(g.tabkey, 4, 10) AND i.po_item = substring(g.tabkey, 14, 5)
+WHERE g.tabname <> 'LIKP'
+UNION ALL
+SELECT c.po_number, c.po_item, c.confirmation_no, g.tabname, g.change_date, g.changenr, g.old_date, g.new_date,
+       datediff(g.new_date, g.old_date)
+FROM log g
+JOIN x_confirmations c ON c.inbound_delivery = substring(g.tabkey, 4, 10)
+WHERE g.tabname = 'LIKP';
 
 -- COMMAND ----------
 
 -- 6. PO LINES: the main table --------------------------------------------------------------------
--- Receipts are matched to schedule lines first-in-first-out by quantity. received_date is the first
+-- Receipts are matched to schedule lines by quantity, earliest requested date first. received_date is the first
 -- day from which net receipts cover the line for good (a receipt reversed later does not count).
+-- expected_date = the day the FULL quantity should be here. Shipped in part: the rest is still due on the
+-- acknowledged date, or else on the requested date.
 CREATE OR REPLACE TEMPORARY VIEW x_po_lines AS
 WITH gr_day AS (
   SELECT po_number, po_item, posting_date, sum(received_qty) AS qty
@@ -152,17 +169,28 @@ WITH gr_day AS (
   JOIN gr_lasting g ON g.po_number = s.po_number AND g.po_item = s.po_item AND g.lasting >= s.cum_end * 0.999
   GROUP BY s.po_number, s.po_item, s.schedule_line
 ), conf AS (
-  SELECT *, sum(confirmed_qty) OVER (PARTITION BY po_number, po_item, confirmation_type
-                                     ORDER BY confirmation_no) - confirmed_qty / 2 AS mid
+  SELECT *, sum(confirmed_qty) OVER (PARTITION BY po_number, po_item, confirmation_type ORDER BY confirmation_no) AS c_end
   FROM x_confirmations
-), conf_line AS (   -- latest confirmation of each schedule line, matched by quantity
-  SELECT s.po_number, s.po_item, s.schedule_line,
-         max_by(c.confirmed_date, struct(c.confirmation_created_date, c.confirmation_type, c.confirmation_no)) AS confirmed_date,
-         min(CASE WHEN c.confirmation_type = 'AB' THEN c.confirmation_created_date END) AS acknowledged_date
+), conf_part AS (   -- quantity of each confirmation that belongs to each schedule line; any surplus goes to the last line
+  SELECT s.po_number, s.po_item, s.schedule_line, s.order_qty, c.confirmation_type, c.confirmation_no, c.confirmed_qty,
+         c.confirmed_date, c.confirmation_created_date,
+         CASE WHEN s.is_last THEN c.c_end ELSE least(c.c_end, s.cum_end) END
+           - greatest(c.c_end - c.confirmed_qty, s.cum_end - s.order_qty) AS qty
   FROM h_schedule s
-  JOIN conf c ON c.po_number = s.po_number AND c.po_item = s.po_item
-             AND c.mid > s.cum_end - s.order_qty AND (c.mid <= s.cum_end OR s.is_last)
-  GROUP BY s.po_number, s.po_item, s.schedule_line
+  JOIN conf c ON c.po_number = s.po_number AND c.po_item = s.po_item AND c.c_end > s.cum_end - s.order_qty
+             AND (s.is_last OR c.c_end - c.confirmed_qty < s.cum_end)
+), conf_ranked AS ( -- newest first: more confirmed than ordered means that older confirmations were replaced
+  SELECT *, sum(qty) OVER (PARTITION BY po_number, po_item, schedule_line, confirmation_type
+                           ORDER BY confirmation_created_date DESC, confirmation_no DESC) - qty AS newer_qty
+  FROM conf_part WHERE qty >= 0.001 * least(order_qty, confirmed_qty)
+), conf_line AS (
+  SELECT po_number, po_item, schedule_line,
+         sum(CASE WHEN confirmation_type = 'LA' THEN qty ELSE 0 END) AS shipped_qty,
+         sum(CASE WHEN confirmation_type = 'AB' THEN qty ELSE 0 END) AS promised_qty,
+         max(CASE WHEN confirmation_type = 'LA' AND newer_qty < order_qty * 0.999 THEN confirmed_date END) AS shipped_date,
+         max(CASE WHEN confirmation_type = 'AB' AND newer_qty < order_qty * 0.999 THEN confirmed_date END) AS promised_date,
+         min(CASE WHEN confirmation_type = 'AB' THEN confirmation_created_date END) AS acknowledged_date
+  FROM conf_ranked GROUP BY po_number, po_item, schedule_line
 ), chg AS (
   SELECT po_number, po_item, line_or_confirmation_no AS schedule_line,
          min_by(old_date, struct(change_date, change_no)) AS first_date
@@ -171,9 +199,14 @@ WITH gr_day AS (
 SELECT concat_ws('-', s.po_number, s.po_item, s.schedule_line) AS po_line_id,
        s.po_number, s.po_item, s.schedule_line, s.vendor_id, trim(v.land1) AS vendor_country,
        s.purchasing_org, s.material, s.plant, s.material_group, s.po_created_date,
-       coalesce(chg.first_date, s.statistical_date, s.requested_date) AS original_promise_date,
-       s.requested_date, c.confirmed_date, c.acknowledged_date,
-       coalesce(c.confirmed_date, s.requested_date) AS expected_date,
+       CASE WHEN s.po_created_date < hist_start THEN coalesce(s.statistical_date, chg.first_date, s.requested_date)
+            ELSE coalesce(chg.first_date, s.requested_date) END AS original_promise_date,   -- older changes are not read
+       s.requested_date, c.acknowledged_date, c.promised_date AS acknowledged_delivery_date,
+       c.shipped_date AS shipping_notice_date, coalesce(c.shipped_qty, 0) * s.to_base AS shipped_qty_base,
+       CASE WHEN c.shipped_qty >= s.order_qty * 0.999 THEN c.shipped_date
+            WHEN c.promised_qty >= s.order_qty * 0.999 THEN greatest(c.shipped_date, c.promised_date)
+            ELSE greatest(c.shipped_date, CASE WHEN c.promised_qty > c.shipped_qty THEN c.promised_date END, s.requested_date)
+       END AS expected_date,                          -- greatest() ignores missing dates
        CASE WHEN cv.covered_date IS NOT NULL THEN cv.covered_date
             WHEN s.delivery_completed AND g.net_received > 0 THEN g.last_receipt END AS received_date,
        CASE WHEN cv.covered_date IS NOT NULL THEN 'RECEIVED'
@@ -243,7 +276,7 @@ FROM prd.rd_ecc.eord WHERE in_scope(werks) AND (sap_client = '' OR mandt = sap_c
 
 -- COMMAND ----------
 
--- 8. OPEN PRODUCTION ORDERS (tool builds): not deleted, not fully delivered -----------------------
+-- 8. OPEN PRODUCTION ORDERS (tool builds): not deleted, not technically completed, not delivered ----
 CREATE OR REPLACE TEMPORARY VIEW x_production_orders AS
 SELECT lpad(trim(o.aufnr), 12, '0') AS order_number, trim(o.werks) AS plant, trim(p.matnr) AS material,
        sap_date(k.gstrp) AS basic_start_date, try_cast(p.psmng AS DOUBLE) AS order_qty,
@@ -257,6 +290,8 @@ LEFT JOIN (SELECT trim(matnr) AS material, trim(bwkey) AS plant,
            FROM prd.rd_ecc.mbew WHERE sap_client = '' OR mandt = sap_client GROUP BY trim(matnr), trim(bwkey)) m
        ON m.material = trim(p.matnr) AND m.plant = trim(o.werks)
 WHERE o.autyp = '10' AND is_blank(o.loekz) AND is_blank(p.elikz) AND in_scope(o.werks)
+  AND (sap_date(o.idat2) IS NULL OR sap_date(o.idat2) > current_date())
+  AND coalesce(try_cast(p.wemng AS DOUBLE), 0) < try_cast(p.psmng AS DOUBLE)
   AND (sap_client = '' OR o.mandt = sap_client);
 
 -- COMMAND ----------

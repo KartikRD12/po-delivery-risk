@@ -19,7 +19,7 @@ DATE_COLS = ["need_date", "created_date", "original_promise", "ack_date", "recei
 
 NUMERIC_FEATURES = [
     "days_to_confirmed_due", "days_since_created", "pct_lead_time_elapsed", "quoted_lead_days",
-    "is_acked", "days_to_ack", "days_open_unacked",
+    "is_acked", "days_to_ack", "days_open_unacked", "shipped_stage",
     "n_date_changes", "total_push_days", "last_push_days", "days_since_last_change",
     "sup_mean_slip_365d", "sup_late_rate_365d", "sup_p90_slip_365d", "sup_n_received_365d",
     "sup_mean_slip_90d", "sup_trend_90_vs_365", "sup_backlog_ratio", "sup_due_month_load",
@@ -39,6 +39,7 @@ READABLE = {  # used to turn SHAP contributions into buyer-friendly reasons
     "is_acked": "supplier acknowledged PO",
     "days_open_unacked": "days without supplier acknowledgement",
     "days_to_ack": "days supplier took to acknowledge",
+    "shipped_stage": "shipped so far (0 nothing, 1 part, 2 all)",
     "n_date_changes": "number of date push-outs",
     "total_push_days": "days already pushed out",
     "last_push_days": "size of last push-out (days)",
@@ -107,6 +108,8 @@ def snapshot(po, ch, asof, backlog_history):
     s["is_acked"] = acked.astype(int)
     s["days_to_ack"] = np.where(acked, (s.ack_date - s.created_date).dt.days, np.nan)
     s["days_open_unacked"] = np.where(acked, 0, s.days_since_created)
+    # Shipping notices known on asof (SAP data only, the demo has none): 0 = nothing shipped, 1 = part, 2 = all
+    s["shipped_stage"] = sum((s[c] <= asof).astype(int) for c in ("first_ship_date", "full_ship_date") if c in s)
 
     # Supplier performance known on asof
     h365, h90 = _supplier_history(po, asof, 365), _supplier_history(po, asof, 90)

@@ -156,7 +156,7 @@ def evaluate(train, test, models, widen):
 
     rows = []
     for name, pred_slip, score in [
-        ("Baseline A: trust supplier confirmed date", np.zeros(len(test)), None),
+        ("Baseline A: trust confirmed date (overdue = arrives today)", (-test.days_to_confirmed_due).clip(lower=0), None),
         ("Baseline B: supplier historical average", b1_slip, b1_late),
         ("ML model (LightGBM)", p.slip_p50, p.p_late),
     ]:
@@ -192,6 +192,8 @@ def evaluate_by_timing(train, test, models, widen):
     groups = {"all lines": due.notna(), f"already > {LATE_THRESHOLD_DAYS} days overdue": due < -LATE_THRESHOLD_DAYS,
               "not yet due": due >= 0, "due in 0-30 days": due.between(0, 30),
               "due in 31-90 days": due.between(31, 90), "due in > 90 days": due > 90}
+    if (test.shipped_stage > 0).any():                                   # SAP data with shipping notices
+        groups["not yet due, not shipped in full yet"] = (due >= 0) & (test.shipped_stage < 2)
     transfer = test.supplier_id.astype(str).str.startswith("PLANT-")     # SAP stock transfers between own plants
     if transfer.any():
         groups["not yet due, outside suppliers only"] = (due >= 0) & ~transfer

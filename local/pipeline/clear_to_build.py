@@ -160,11 +160,12 @@ def allocate(demand, supply, on_hand, arrivals):
 
 
 def summarise_builds(horizon, demand, ready, parts, today):
-    """Per-build risk, and per (build, part) how often it blocks and what expediting it is worth."""
+    """Per-build risk, and per (build, part) how often it blocks and what expediting it is worth.
+    demand.kit_date is the day each part is needed: usually, but not always, the build's kit date."""
     h = horizon.reset_index(drop=True).copy()
     # A build already past its kit date is clear if all parts are here today, but has less slack
-    planned = days(h.kit_date, today)
-    kit, slack = np.maximum(planned, 0), quarter_slack(h.build_date) + np.minimum(planned, 0)
+    slack = quarter_slack(h.build_date) + np.minimum(days(h.kit_date, today), 0)
+    needed = np.maximum(days(demand.kit_date, today), 0)
     pinfo = parts.drop_duplicates("part_id").set_index("part_id")
     part_ids, rows_of = demand.part_id.to_numpy(), demand.groupby("build_id").indices
     sims = np.arange(ready.shape[0])
@@ -172,7 +173,7 @@ def summarise_builds(horizon, demand, ready, parts, today):
     tops, blockers = [], []
     for i, b in enumerate(h.build_id):
         cols = rows_of[b]
-        late = np.maximum(ready[:, cols] - kit[i], 0)
+        late = np.maximum(ready[:, cols] - needed[cols], 0)
         top = late.argmax(axis=1)
         delay[:, i] = late[sims, top]
         late[sims, top] = 0
