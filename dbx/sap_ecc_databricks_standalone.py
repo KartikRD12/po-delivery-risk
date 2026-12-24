@@ -1561,6 +1561,16 @@ else:
     where_from["share_of_requirements"] = where_from.requirements / max(len(source), 1)
     print("Where the parts of upcoming builds come from:")
     show(where_from)
+    # How far is each upcoming build from complete? One missing part blocks a build just like twenty do
+    short = source.assign(missing=source.source != "1 in stock", not_ordered=source.source == "4 not ordered")
+    short = short.groupby("build_id")[["missing", "not_ordered"]].sum()
+    bands = pd.cut(short.missing, [-1, 0, 2, 5, 10, np.inf],
+                   labels=["0 complete", "1-2 parts", "3-5 parts", "6-10 parts", "more than 10 parts"])
+    missing_parts = short.groupby(bands.astype(str)).agg(builds=("missing", "size"), avg_parts_missing=("missing", "mean"),
+                                                         avg_parts_not_ordered=("not_ordered", "mean")).reset_index()
+    missing_parts = missing_parts.rename(columns={"missing": "parts_not_in_stock_today"}).sort_values("avg_parts_missing")
+    print("Upcoming builds by number of parts not in stock today:")
+    show(missing_parts)
 
     rng = np.random.default_rng(config.SEED)
     cells = len(supply) + len(demand)

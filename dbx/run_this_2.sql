@@ -27,6 +27,7 @@ parts AS (
   JOIN orders o ON o.aufnr = r.aufnr AND o.closed = 0 AND o.delivered = 0
   LEFT JOIN stock s ON s.matnr = r.matnr
   WHERE r.werks = '4070' AND trim(coalesce(r.xloek, '')) = '' AND trim(coalesce(r.kzear, '')) = ''
+    AND trim(coalesce(r.dumps, '')) = '' AND trim(coalesce(r.schgt, '')) = ''      -- no phantom or bulk items
     AND trim(coalesce(r.matnr, '')) <> '' AND r.bdmng > coalesce(r.enmng, 0)
 )
 SELECT '01 Orders in the window' AS check_name, count(*) AS how_many FROM orders
