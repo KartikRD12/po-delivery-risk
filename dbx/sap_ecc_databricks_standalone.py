@@ -1777,7 +1777,8 @@ show(watch.assign(top5=watch["rank"] <= 0.05 * len(watch)).groupby("buyer_group"
 
 build_risk = expedite = None
 if not SIMULATE:
-    print("Clear-to-build skipped: stock and requirements in SAP only show today's state (see simulate_builds).")
+    print("Use case 2 (clear-to-build) skipped: " + ("simulate_builds is 'no'." if SIM_MODE == "no" else
+          "stock and requirements in SAP only show today's state, so it needs today's date (or simulate_builds = 'yes')."))
 else:
     KIT = pd.Timedelta(days=config.KITTING_LEAD_DAYS)
     BUFFER = pd.Timedelta(days=config.PLANNING_BUFFER_DAYS)
