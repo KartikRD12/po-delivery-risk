@@ -58,6 +58,10 @@ SELECT lpad(trim(k.ebeln), 10, '0')                        AS po_number,
        lpad(trim(p.ebelp), 5, '0')                         AS po_item,
        CASE WHEN is_blank(k.lifnr) THEN concat('PLANT-', trim(k.reswk)) ELSE trim(k.lifnr) END AS vendor_id,
        trim(k.ekorg)                                       AS purchasing_org,
+       trim(k.ekgrp)                                       AS buyer_group,
+       trim(k.bsart)                                       AS po_type,
+       trim(p.pstyp)                                       AS item_category,   -- 0 = standard, 3 = subcontracting, ...
+       trim(p.txz01)                                       AS description,
        sap_date(k.aedat)                                   AS po_created_date,
        trim(k.waers)                                       AS currency,
        trim(p.matnr)                                       AS material,
@@ -198,8 +202,9 @@ WITH gr_day AS (
   FROM x_date_changes WHERE changed_table = 'EKET' GROUP BY po_number, po_item, line_or_confirmation_no
 )
 SELECT concat_ws('-', s.po_number, s.po_item, s.schedule_line) AS po_line_id,
-       s.po_number, s.po_item, s.schedule_line, s.vendor_id, trim(v.land1) AS vendor_country,
-       s.purchasing_org, s.material, s.plant, s.material_group, s.po_created_date,
+       s.po_number, s.po_item, s.schedule_line, s.vendor_id, trim(v.name1) AS vendor_name, trim(v.land1) AS vendor_country,
+       s.purchasing_org, s.buyer_group, s.po_type, s.item_category, s.material, s.description, s.plant, s.material_group,
+       s.po_created_date,
        CASE WHEN s.po_created_date < hist_start THEN coalesce(s.statistical_date, chg.first_date, s.requested_date)
             ELSE coalesce(chg.first_date, s.requested_date) END AS original_promise_date,   -- older changes are not read
        s.requested_date, c.acknowledged_date, c.promised_date AS acknowledged_delivery_date,
@@ -231,7 +236,7 @@ LEFT JOIN prd.rd_ecc.lfa1 v ON trim(v.lifnr) = s.vendor_id AND (sap_client = '' 
 
 -- 7. MASTER DATA ----------------------------------------------------------------------------------
 CREATE OR REPLACE TEMPORARY VIEW x_vendors AS
-SELECT trim(lifnr) AS vendor_id, trim(land1) AS country
+SELECT trim(lifnr) AS vendor_id, trim(name1) AS vendor_name, trim(land1) AS country
 FROM prd.rd_ecc.lfa1 WHERE sap_client = '' OR mandt = sap_client;
 
 -- COMMAND ----------

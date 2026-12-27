@@ -25,11 +25,12 @@ NUMERIC_FEATURES = [
     "sup_mean_slip_90d", "sup_trend_90_vs_365", "sup_backlog_ratio", "sup_due_month_load",
     "network_backlog_ratio",
     "network_slip_90d",
+    "sup_overdue_share", "sup_pushed_share_30d", "part_most_overdue_days",
     "part_mean_slip_hist", "part_n_received",
     "complexity", "is_new_part", "single_source", "log_unit_cost", "qty",
     "due_near_lunar_new_year", "due_near_golden_week", "due_quarter_end", "due_month",
 ]
-CATEGORICAL_FEATURES = ["region", "commodity"]
+CATEGORICAL_FEATURES = ["region", "commodity", "po_type"]
 FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
 
 READABLE = {  # used to turn SHAP contributions into buyer-friendly reasons
@@ -54,12 +55,15 @@ READABLE = {  # used to turn SHAP contributions into buyer-friendly reasons
     "sup_due_month_load": "supplier workload in the due month vs normal",
     "network_backlog_ratio": "total open POs (all suppliers) vs past year",
     "network_slip_90d": "avg slip across all suppliers last 90d",
+    "sup_overdue_share": "share of this supplier's open lines that are overdue",
+    "sup_pushed_share_30d": "share of this supplier's open lines pushed out in the last 30 days",
+    "part_most_overdue_days": "days overdue of this part's oldest open line",
     "part_mean_slip_hist": "this part's historical slip (days)",
     "due_near_lunar_new_year": "due near Lunar New Year",
     "due_near_golden_week": "due near Golden Week",
     "complexity": "part complexity", "is_new_part": "new part number",
     "quoted_lead_days": "quoted lead time (days)", "region": "supplier region",
-    "commodity": "commodity", "due_quarter_end": "due at quarter end",
+    "commodity": "commodity", "po_type": "PO type", "due_quarter_end": "due at quarter end",
 }
 
 
@@ -72,6 +76,7 @@ def load_erp(prefix="erp"):
     po = po.merge(parts.drop(columns=["supplier_id", "commodity"]), on="part_id") \
            .merge(sups, on="supplier_id")
     po["log_unit_cost"] = np.log1p(po.unit_cost)
+    po["po_type"] = "NB"                 # SAP data has several PO types; the demo has one
     po["hist_slip"] = (po.received_date - po.original_promise).dt.days  # NaN while open
     return po, ch
 
@@ -119,6 +124,12 @@ def snapshot(po, ch, asof, backlog_history):
     s["sup_n_received_365d"] = s.supplier_id.map(h365["n"]).fillna(0)
     s["sup_mean_slip_90d"] = s.supplier_id.map(h90["mean"])
     s["sup_trend_90_vs_365"] = s.sup_mean_slip_90d - s.sup_mean_slip_365d
+
+    # Trouble right now, from the lines that are still open (received lines only show past trouble)
+    pushed = c.po_line_id[(c.change_date > asof - pd.Timedelta(days=30)) & (c.push_days > 0)]
+    s["sup_overdue_share"] = (s.days_to_confirmed_due < 0).groupby(s.supplier_id).transform("mean")
+    s["sup_pushed_share_30d"] = s.po_line_id.isin(pushed).groupby(s.supplier_id).transform("mean")
+    s["part_most_overdue_days"] = (-s.groupby("part_id").days_to_confirmed_due.transform("min")).clip(lower=0)
 
     # Backlog: open lines now vs the supplier's average over the previous 26 snapshots
     open_now = s.groupby("supplier_id").size()

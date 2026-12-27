@@ -3,9 +3,10 @@
 An end-to-end demo of two connected supply-chain ML use cases for a semiconductor equipment
 maker (high-mix, low-volume tools, long-lead single-source parts):
 
-1. **PO delivery prediction.** For every open purchase-order line: how likely is it to be late,
-   and by how many days (a range, not one date)?
-2. **Clear-to-build and revenue at risk.** Feed those ranges into a Monte Carlo simulation of
+1. **PO delivery prediction.** For every open purchase-order line: how likely is it to come more than
+   7 or more than 30 days late, and why? The result is a weekly **watch list for buyers**: lines that
+   still look fine in the ERP, but will probably come late.
+2. **Clear-to-build and revenue at risk.** Feed the likely delays into a Monte Carlo simulation of
    the build schedule. For each tool build it gives the chance all parts are on hand, which
    parts will block it, and how much revenue could slip past quarter-end.
 
@@ -22,14 +23,14 @@ local/                      runs anywhere (laptop, Colab) on synthetic data
     config.py               settings (dates, horizon, buffers, number of simulation runs)
     generate_data.py        step 1: synthetic ERP data + hidden ground truth
     features.py             step 2: point-in-time feature snapshots
-    train_po_model.py       step 3: PO delivery models, baselines, calibration, scoring
+    train_po_model.py       step 3: PO delivery models, baselines, calibration, scoring, buyer watch list
     clear_to_build.py       step 4: Monte Carlo clear-to-build, expedite list, backtest vs simple rules
     rolling_backtest.py     step 5: repeats the whole backtest from 6 different dates
     report.py               step 6: writes outputs/results.md
-  tests/                    fast checks: no future leakage, allocation, need dates, revenue attribution, placeholder dates
+  tests/                    fast checks: no future leakage, watch list, allocation, need dates, revenue attribution
   outputs/results.md        latest results
 dbx/                        Databricks
-  sap_ecc_databricks.py     notebook: SAP ECC (rd_ecc) -> model -> simulation -> Delta tables + MLflow
+  sap_ecc_databricks.py     notebook: SAP ECC (rd_ecc) -> model -> watch list (-> simulation) -> Delta tables + MLflow
   sap_ecc_databricks_standalone.py   same notebook in ONE file: paste it into any notebook (generated)
   build_standalone.py       rebuilds the standalone file after a code change
   sap_ecc_extract.sql       SQL only: the same SAP data as clean views, without the model
@@ -62,25 +63,30 @@ Without a Git folder: paste all of `dbx/sap_ecc_databricks_standalone.py` into o
 | `plants` | plants to read; start with one |
 | `output_schema` | your own schema for the results; blank = only show them |
 | `fx_to_usd` | rates such as `EUR:1.08,SGD:0.74`; amounts without a rate are left out |
-| `max_training_rows` | lower it if the notebook runs out of memory (500,000 is enough for one plant) |
+| `simulate_builds` | use case 2 (clear-to-build): `no` (default), `auto` (only if the as-of date is today) or `yes` |
+| `max_training_rows` | 500,000 is enough for one plant; lower it if the notebook runs out of memory |
 | `confirmation_types` | EKES types to use: `AB` order acknowledgement, `LA` shipping notice |
-| `lookback_years`, `horizon_weeks`, `n_sims`, `dead_po_days`, `as_of_date`, `simulate_builds` | see the label of each widget |
+| `lookback_years`, `horizon_weeks`, `n_sims`, `dead_po_days`, `as_of_date` | see the label of each widget |
 
-It reads EKKO, EKPO, EKET, EKES, EKBE, CDHDR, CDPOS, LFA1, MARA, MARC, MARD, MBEW, EINA, EINE,
-EORD, AUFK, AFKO, AFPO and RESB, plus T001K, T001 and TCURX for currencies if available. It writes
-Delta tables and keeps every run by `as_of_date` (a re-run replaces only its own date):
+It reads EKKO, EKPO, EKET, EKES, EKBE, CDHDR, CDPOS, LFA1, MARA, MARC, EINA and EINE; use case 2 adds MARD, MBEW,
+EORD, AUFK, AFKO, AFPO and RESB. If available, it also reads T024 (names of the buyer groups) and T001K, T001 and TCURX
+(currencies). It writes Delta tables and keeps every run by `as_of_date` (a re-run replaces only its own date):
 
 | Table | Content |
 |---|---|
+| `po_watch_list` | **for buyers:** lines due in 15 to 90 days and not shipped in full, riskiest first, one row per supplier and part |
+| `po_watch_list_test` | how often such a list was right in the last 4 quarters, compared with a simple rule without ML |
 | `po_on_time` | how late deliveries really are, every PO line counted once |
-| `po_risk_scores` | every open PO line: P(late), delay range, reasons |
-| `build_risk`, `expedite_list` | clear-to-build result per order, blocking parts, value **at cost** |
+| `po_risk_scores` | every open PO line: chance of > 7 and > 30 days late, delay range, reasons |
+| `build_risk`, `expedite_list` | use case 2: clear-to-build result per order, blocking parts, value **at cost** |
 | `po_model_metrics`, `po_model_backtest` | test scores, latest quarter and earlier quarters |
 | `po_model_by_timing` | the same test split by due date: judge the model on "not yet due" |
 | `po_model_monitoring` | earlier predictions compared with the goods receipts that followed |
 
-All four models are logged to MLflow. Things to know before trusting the numbers:
+All models are logged to MLflow. Things to know before trusting the numbers:
 
+- **Late = more than 7 days after the date SAP showed on the day of the forecast.** Buyers move dates by hand. The change
+  log says when, not why: if they mostly move them because the part is needed later, the model learns that too. Ask them.
 - **Past as-of dates work for the PO model only.** SAP overwrites stock (MARD), requirements (RESB) and
   orders, so clear-to-build is skipped for past dates. To backtest it, start keeping daily copies now.
 - **Set `fx_to_usd`** if you buy or value stock in other currencies. Amounts without a rate are left out.
@@ -96,8 +102,7 @@ All four models are logged to MLflow. Things to know before trusting the numbers
   before their requirement date, 28 days buffer for parts still to be ordered, 21 days from build start to shipment.
 - **Status:** tested on Spark 3.5 and 4 with SAP-shaped synthetic tables (part shipments, replaced and deleted notices,
   reversals, returns, order units, yen prices, stock transfers) and against an independent calculation on random
-  orders. The first runs on real SAP data worked technically; their scores came from a version that got part
-  shipments wrong, so take the numbers from a run with the current version.
+  orders. It also runs on real SAP data: judge it there by `po_watch_list_test` from your own run.
 
 ---
 
@@ -157,22 +162,26 @@ So for **every Monday** we take every PO line that was open that day and compute
 | PO line | days until confirmed due date, % of lead time elapsed, acknowledged?, days without acknowledgement |
 | Change history | number of push-outs, total days pushed, size of last push, days since last change |
 | Supplier (rolling) | 12-month avg slip, late rate, worst-case (P90) slip, 90-day trend, backlog vs normal |
+| Trouble right now | share of the supplier's open lines that are overdue or were pushed out in the last 30 days, overdue lines of the same part |
 | Market | total open POs vs past year, average slip across all suppliers (captures industry cycles) |
 | Part | historical slip of this part, complexity, new part, single source, cost |
 | Calendar | due near Lunar New Year or Golden Week, quarter-end, month |
 
-**Label:** days the part arrived after the confirmed date as known on that day. "Late" means more than 7 days.
+**Label:** days the part arrived after the confirmed date as known on that day. "Late" means more than 7 days,
+"very late" more than 30 days.
 This gives 119 weekly snapshots and about 370k rows.
 
 ## Step 3: PO delivery model (`train_po_model.py`)
 
-- **LightGBM classifier** gives P(late), which ranks the buyer's action list.
+- **Two LightGBM classifiers** give P(late) and P(very late). Their sum ranks the buyer's watch list.
+- **Watch list:** lines due in 15 to 90 days and not shipped yet, one row per supplier and part. Overdue lines are left
+  out: buyers know those already.
 - **LightGBM quantile regression** at P10 / P50 / P90 gives a slip *range*, which step 4 needs.
 - **Time-based split:** train on what was known on 6 January 2025, test on Q1 2025. Never split randomly. Repeated on 4 quarters.
 - **Labels as known at the cutoff:** train on lines whose due date is at least 45 days past. Parts still
   missing count as late with the delay so far, so the worst lines are not dropped.
 - **Conformal calibration:** widen the P10-P90 band using errors on the most recent held-out quarter, from a
-  model that never saw those outcomes. It covers 80.4% of the test lines (target 80%).
+  model that never saw those outcomes. It covers 78.6% of the test lines (target 80%).
 - **SHAP explanations:** each line gets its top 3 reasons in plain words, for example
   "supplier late rate last 12m = 0.96; days without supplier acknowledgement = 26".
 
@@ -182,11 +191,22 @@ This gives 119 weekly snapshots and about 370k rows.
 |---|---|---|---|
 | A: trust supplier confirmed date (overdue = arrives today) | 8.52 | n/a | n/a |
 | B: supplier historical average | 6.31 | 0.71 | 74% |
-| **ML model** | **5.21** | **0.82** | **96%** |
+| **ML model** | **5.02** | **0.85** | **96%** |
 
-The model beats both baselines in all 4 test quarters (MAE 4.4 to 5.4 days, AUC 0.77 to 0.85). Precision in
-the top 10% ranges from 69% in a calm quarter (18% of lines late) to 96% in a stressed one (42% late).
-It also gives **early warnings**: 477 lines due more than 2 weeks out have P(late) >= 50%.
+The model beats both baselines in all 4 test quarters (MAE 4.5 to 5.2 days, AUC 0.81 to 0.86).
+
+**The watch list is what a buyer sees, so it gets its own test.** If buyers had received the riskiest lines of the watch list
+every week of the test quarter, how many of them really came more than 7 days late?
+
+| List | ML model | Simple rule (past of the same supplier) | All lines it could contain |
+|---|---|---|---|
+| riskiest 5% | **95%** | 84% | 43% |
+| riskiest 10% | **94%** | 74% | 43% |
+| riskiest 25% | **92%** | 62% | 43% |
+
+The riskiest 5% in the 4 quarters: 82 to 98% with the model, 58 to 88% with the simple rule. The warning came about 18 to 29 days
+before the date was moved or passed. Very late lines (more than 30 days) are rare in this synthetic data and hard to
+predict there; real data usually has more of them.
 
 ## Step 4: Clear-to-build simulation (`clear_to_build.py`)
 
@@ -210,17 +230,17 @@ about 1,600 builds). Averages per date:
 
 | Question | Simulation | Best simple rule | Verdict |
 |---|---|---|---|
-| Which builds will slip? (AUC), 6 dates here | 0.66 | 0.56 (confirmed dates) | better |
-| Which builds will slip? (AUC), 12 fresh dates | 0.81 | 0.71 (days until kit date) | better |
-| Is the part that really blocked the build in the top 3? | 44% | 47% (confirmed dates) | **no better** |
+| Which builds will slip? (AUC), 6 dates here | 0.69 | 0.56 (confirmed dates) | better |
+| Which builds will slip? (AUC), 12 fresh dates | 0.82 | 0.71 (days until kit date) | better |
+| Is the part that really blocked the build in the top 3? | 48% | 47% (confirmed dates) | **no better** |
 | Quarter-end misses caught in the top 10, 12 fresh dates | 74 of 78 | 77 of 78 (least days to quarter-end) | **no better** |
 
-- **Probabilities are too optimistic.** Builds given a 0-20% chance of slipping slipped 48% of the time, and
+- **Probabilities are too optimistic.** Builds given a 0-20% chance of slipping slipped 45% of the time, and
   revenue at risk is usually too low. Use the ranking, not the absolute numbers.
-- Results vary a lot by date: AUC from 0.56 to 0.98.
+- Results vary a lot by date: AUC from 0.56 to 0.95.
 - An earlier version of this README reported an AUC of 0.85 and "all 3 quarter misses in the top 4". That was
   one date, the design had been tuned on it, and the list length depended on the answer. On that same date the
-  corrected version scores **0.56**.
+  corrected version scores **0.59**.
 
 ## Five problems found while building this (good interview material)
 

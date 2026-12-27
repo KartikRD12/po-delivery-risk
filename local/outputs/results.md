@@ -13,50 +13,73 @@ Target = days the part arrives after the supplier's confirmed date known on that
 |---|---|---|---|---|---|
 | Baseline A: trust confirmed date (overdue = arrives today) | 8.523 |  |  |  |  |
 | Baseline B: supplier historical average | 6.307 | 0.710 | 0.736 | 0.181 | 0.236 |
-| ML model (LightGBM) | 5.208 | 0.819 | 0.955 | 0.234 | 0.169 |
+| ML model (LightGBM) | 5.022 | 0.854 | 0.958 | 0.235 | 0.156 |
 
 - **MAE**: average error in predicted arrival (days). Lower is better.
 - **AUC late**: how well the model ranks lines that end up >7 days late (0.5 = random).
 - **Precision top 10%**: of the 10% riskiest lines on the buyer's list, the share that really was late.
-- **P10-P90 interval coverage**: 76.5% raw, 80.4% after conformal
-  widening of +/-0.4 days (target 80%).
+- **P10-P90 interval coverage**: 76.8% raw, 78.6% after conformal
+  widening of +/-0.2 days (target 80%).
 
 ### Same test repeated on earlier quarters
 
-| test quarter | test rows | late rate | MAE confirmed | MAE supplier avg | MAE model | AUC supplier avg | AUC model | precision top10% |
+| test quarter | test rows | late rate | not received yet | MAE confirmed | MAE supplier avg | MAE model | AUC supplier avg | AUC model | precision top10% |
+|---|---|---|---|---|---|---|---|---|---|
+| 2024-12-16 to 2025-03-10 | 54683 | 0.415 | 0.000 | 8.827 | 6.520 | 5.207 | 0.710 | 0.856 | 0.961 |
+| 2024-09-16 to 2024-12-09 | 37421 | 0.289 | 0.000 | 7.147 | 6.089 | 4.602 | 0.682 | 0.861 | 0.919 |
+| 2024-06-17 to 2024-09-09 | 28904 | 0.209 | 0.000 | 5.606 | 5.693 | 4.622 | 0.636 | 0.807 | 0.757 |
+| 2024-03-18 to 2024-06-10 | 26335 | 0.176 | 0.000 | 5.589 | 6.367 | 4.484 | 0.669 | 0.828 | 0.690 |
+
+### Watch-list test: what if buyers had received the riskiest lines every week?
+
+The watch list holds the lines where a call can still help: due in 15 to 90 days and not shipped yet, one row per
+supplier and part. The table shows how many of the listed lines really came late (more than 7 days) or very late
+(more than 30 days). "Simple rule" is the same list made without ML, from the past of the same supplier. "Days of
+warning": until the date was moved or passed in the ERP (median of the lines that came late).
+
+| list | rows checked | late: model | late: simple rule | late: all lines | very late: model | very late: simple rule | very late: all lines | days of warning |
 |---|---|---|---|---|---|---|---|---|
-| 2024-12-16 to 2025-03-10 | 54683 | 0.415 | 8.827 | 6.520 | 5.397 | 0.710 | 0.829 | 0.962 |
-| 2024-09-16 to 2024-12-09 | 37421 | 0.289 | 7.147 | 6.089 | 4.649 | 0.682 | 0.851 | 0.933 |
-| 2024-06-17 to 2024-09-09 | 28904 | 0.209 | 5.606 | 5.693 | 4.370 | 0.636 | 0.772 | 0.751 |
-| 2024-03-18 to 2024-06-10 | 26335 | 0.176 | 5.589 | 6.367 | 4.672 | 0.669 | 0.801 | 0.686 |
+| riskiest 1% | 26 | 0.923 | 0.769 | 0.429 | 0.038 | 0.038 | 0.042 | 20.000 |
+| riskiest 5% | 104 | 0.952 | 0.837 | 0.429 | 0.077 | 0.010 | 0.042 | 18.000 |
+| riskiest 10% | 221 | 0.941 | 0.738 | 0.429 | 0.086 | 0.009 | 0.042 | 18.000 |
+| riskiest 25% | 546 | 0.919 | 0.615 | 0.429 | 0.046 | 0.005 | 0.042 | 17.000 |
+
+The riskiest 5% in earlier quarters:
+
+| test quarter | list | rows checked | late: model | late: simple rule | late: all lines | very late: model | very late: simple rule | very late: all lines | days of warning |
+|---|---|---|---|---|---|---|---|---|---|
+| 2024-12-16 to 2025-03-10 | riskiest 5% | 104 | 0.981 | 0.875 | 0.442 | 0.144 | 0.019 | 0.046 | 18.000 |
+| 2024-09-16 to 2024-12-09 | riskiest 5% | 104 | 0.913 | 0.779 | 0.287 | 0.019 | 0.000 | 0.027 | 29.000 |
+| 2024-06-17 to 2024-09-09 | riskiest 5% | 104 | 0.817 | 0.692 | 0.215 | 0.000 | 0.010 | 0.008 | 24.000 |
+| 2024-03-18 to 2024-06-10 | riskiest 5% | 104 | 0.913 | 0.577 | 0.166 | 0.067 | 0.019 | 0.017 | 23.000 |
 
 ### Calibration (does "30% risk" mean 30%?)
 
 | bucket | lines | predicted | actual |
 |---|---|---|---|
-| (-0.001, 0.1] | 11059 | 0.06 | 0.12 |
-| (0.1, 0.2] | 12094 | 0.15 | 0.20 |
-| (0.2, 0.3] | 8202 | 0.25 | 0.32 |
-| (0.3, 0.5] | 9433 | 0.39 | 0.48 |
-| (0.5, 0.7] | 4947 | 0.59 | 0.68 |
-| (0.7, 1.0] | 8688 | 0.87 | 0.91 |
+| (-0.001, 0.1] | 12845 | 0.05 | 0.06 |
+| (0.1, 0.2] | 10664 | 0.15 | 0.21 |
+| (0.2, 0.3] | 7434 | 0.25 | 0.35 |
+| (0.3, 0.5] | 9159 | 0.39 | 0.49 |
+| (0.5, 0.7] | 5203 | 0.59 | 0.71 |
+| (0.7, 1.0] | 9118 | 0.87 | 0.91 |
 
 ### What drives late deliveries (share of model gain)
 
 | index | share |
 |---|---|
-| part_mean_slip_hist | 12.4% |
-| sup_due_month_load | 7.5% |
-| total_push_days | 7.5% |
-| sup_late_rate_365d | 6.8% |
-| days_to_confirmed_due | 5.3% |
-| sup_mean_slip_90d | 4.7% |
-| region | 4.6% |
-| due_month | 4.4% |
-| commodity | 4.4% |
-| last_push_days | 3.8% |
-| sup_backlog_ratio | 3.7% |
-| sup_n_received_365d | 3.7% |
+| sup_pushed_share_30d | 16.5% |
+| part_mean_slip_hist | 7.7% |
+| total_push_days | 6.5% |
+| sup_due_month_load | 6.2% |
+| sup_late_rate_365d | 5.7% |
+| days_to_confirmed_due | 5.2% |
+| last_push_days | 3.9% |
+| is_new_part | 3.8% |
+| due_month | 3.8% |
+| region | 3.4% |
+| commodity | 3.0% |
+| sup_mean_slip_365d | 2.8% |
 
 ### Buyer risk list: top 10 open PO lines today
 
@@ -65,34 +88,34 @@ so buyers probably know about them. The model's value is estimating *how much la
 
 | po_line_id | supplier_id | commodity | confirmed_date_asof | p_late | slip_range | top_reasons |
 |---|---|---|---|---|---|---|
-| L040798 | S025 | Robotics | 2025-06-26 | 100% | +12 / +16 / +27 | days until confirmed due date = -11; supplier late rate last 12m = 0.96; new part number = 1 |
-| L040390 | S001 | Ceramics | 2025-06-26 | 100% | +12 / +14 / +31 | days until confirmed due date = -11; number of date push-outs = 4; days already pushed out = 16 |
-| L044182 | S025 | Robotics | 2025-09-01 | 100% | +15 / +23 / +28 | supplier late rate last 12m = 0.96; new part number = 1; this part's historical slip (days) = 18.77 |
-| L039742 | S003 | Quartz | 2025-06-23 | 100% | +18 / +20 / +28 | days until confirmed due date = -14; number of date push-outs = 4; days already pushed out = 18 |
-| L039507 | S003 | Quartz | 2025-06-15 | 100% | +17 / +21 / +28 | days until confirmed due date = -22; number of date push-outs = 3; days already pushed out = 16 |
-| L039319 | S003 | Quartz | 2025-06-15 | 100% | +18 / +20 / +31 | days until confirmed due date = -22; number of date push-outs = 3; days already pushed out = 20 |
-| L039447 | S003 | Quartz | 2025-06-12 | 100% | +17 / +24 / +28 | days until confirmed due date = -25; supplier avg slip last 90d (days) = 19.36; supplier late rate last 12m = 0.65 |
-| L040105 | S003 | Quartz | 2025-06-23 | 100% | +17 / +20 / +28 | days until confirmed due date = -14; number of date push-outs = 3; days already pushed out = 19 |
-| L039366 | S003 | Quartz | 2025-06-10 | 100% | +17 / +25 / +34 | days until confirmed due date = -27; supplier late rate last 12m = 0.65; supplier avg slip last 90d (days) = 19.36 |
-| L040071 | S003 | Quartz | 2025-06-24 | 100% | +11 / +12 / +24 | days until confirmed due date = -13; number of date push-outs = 3; days already pushed out = 22 |
+| L039742 | S003 | Quartz | 2025-06-23 | 100% | +18 / +22 / +34 | days until confirmed due date = -14; number of date push-outs = 4; share of this supplier's open lines pushed out in the last 30 days = 0.42 |
+| L040390 | S001 | Ceramics | 2025-06-26 | 100% | +12 / +15 / +24 | days until confirmed due date = -11; number of date push-outs = 4; days already pushed out = 16 |
+| L040798 | S025 | Robotics | 2025-06-26 | 100% | +11 / +15 / +28 | days until confirmed due date = -11; supplier late rate last 12m = 0.96; share of this supplier's open lines pushed out in the last 30 days = 0.3 |
+| L039319 | S003 | Quartz | 2025-06-15 | 100% | +18 / +22 / +32 | days until confirmed due date = -22; share of this supplier's open lines pushed out in the last 30 days = 0.42; number of date push-outs = 3 |
+| L039507 | S003 | Quartz | 2025-06-15 | 100% | +18 / +23 / +34 | days until confirmed due date = -22; share of this supplier's open lines pushed out in the last 30 days = 0.42; number of date push-outs = 3 |
+| L040105 | S003 | Quartz | 2025-06-23 | 100% | +18 / +22 / +32 | days until confirmed due date = -14; share of this supplier's open lines pushed out in the last 30 days = 0.42; number of date push-outs = 3 |
+| L040071 | S003 | Quartz | 2025-06-24 | 100% | +12 / +16 / +27 | days until confirmed due date = -13; share of this supplier's open lines pushed out in the last 30 days = 0.42; number of date push-outs = 3 |
+| L039930 | S003 | Quartz | 2025-06-30 | 100% | +9 / +12 / +23 | days until confirmed due date = -7; number of date push-outs = 4; share of this supplier's open lines pushed out in the last 30 days = 0.42 |
+| L040246 | S003 | Quartz | 2025-06-28 | 100% | +12 / +17 / +33 | days until confirmed due date = -9; share of this supplier's open lines pushed out in the last 30 days = 0.42; number of date push-outs = 3 |
+| L040155 | S001 | Ceramics | 2025-06-30 | 100% | +9 / +12 / +18 | days until confirmed due date = -7; number of date push-outs = 3; days overdue of this part's oldest open line = 16 |
 
-### Early warnings: risky lines that still look fine (due in more than 14 days)
+### Watch list for buyers: top 10 of 168 rows
 
-The supplier has not signalled a problem yet. These are the lines to chase now.
-477 lines due in more than 14 days have P(late) >= 50%.
+These lines still look fine: the date is at least 15 days away. They are the ones to chase now.
+59 rows have P(late) >= 50%.
 
-| po_line_id | supplier_id | commodity | confirmed_date_asof | p_late | slip_range | top_reasons |
-|---|---|---|---|---|---|---|
-| L044182 | S025 | Robotics | 2025-09-01 | 100% | +15 / +23 / +28 | supplier late rate last 12m = 0.96; new part number = 1; this part's historical slip (days) = 18.77 |
-| L042778 | S002 | Quartz | 2025-08-07 | 100% | +13 / +24 / +27 | supplier late rate last 12m = 0.96; supplier workload in the due month vs normal = 2.36; days already pushed out = 0 |
-| L043107 | S002 | Quartz | 2025-08-15 | 100% | +12 / +23 / +27 | supplier late rate last 12m = 0.96; supplier workload in the due month vs normal = 2.36; this part's historical slip (days) = 13.71 |
-| L043812 | S002 | Quartz | 2025-08-26 | 100% | +12 / +23 / +27 | supplier late rate last 12m = 0.96; supplier workload in the due month vs normal = 2.36; this part's historical slip (days) = 13.71 |
-| L044088 | S025 | Robotics | 2025-09-01 | 100% | +14 / +21 / +26 | supplier late rate last 12m = 0.96; this part's historical slip (days) = 18.77; new part number = 1 |
-| L044229 | S025 | Robotics | 2025-09-01 | 100% | +14 / +21 / +26 | supplier late rate last 12m = 0.96; this part's historical slip (days) = 18.77; new part number = 1 |
-| L044276 | S025 | Robotics | 2025-09-12 | 100% | +15 / +21 / +26 | supplier late rate last 12m = 0.96; this part's historical slip (days) = 18.77; new part number = 1 |
-| L044135 | S025 | Robotics | 2025-09-04 | 100% | +14 / +21 / +26 | supplier late rate last 12m = 0.96; this part's historical slip (days) = 18.77; new part number = 1 |
-| L041936 | S026 | Electrical | 2025-07-22 | 99% | +10 / +23 / +27 | supplier late rate last 12m = 0.95; supplier workload in the due month vs normal = 2.04; this part's historical slip (days) = 11.87 |
-| L042555 | S026 | Electrical | 2025-07-29 | 99% | +10 / +24 / +29 | supplier late rate last 12m = 0.95; supplier workload in the due month vs normal = 2.04; this part's historical slip (days) = 9.69 |
+| po_line_id | supplier_id | part_id | confirmed_date_asof | p_late | p_very_late | slip_range | top_reasons |
+|---|---|---|---|---|---|---|---|
+| L045169 | S025 | P0042 | 2025-09-24 | 99% | 2% | +13 / +20 / +27 | supplier late rate last 12m = 0.96; new part number = 1; this part's historical slip (days) = 18.77 |
+| L042778 | S002 | P0118 | 2025-08-07 | 100% | 1% | +13 / +24 / +27 | supplier workload in the due month vs normal = 2.36; supplier late rate last 12m = 0.96; share of this supplier's open lines pushed out in the last 30 days = 0.4 |
+| L041936 | S026 | P0087 | 2025-07-22 | 99% | 1% | +10 / +21 / +25 | supplier late rate last 12m = 0.95; share of this supplier's open lines pushed out in the last 30 days = 0.52; supplier workload in the due month vs normal = 2.04 |
+| L042555 | S026 | P0095 | 2025-07-29 | 99% | 1% | +10 / +22 / +28 | supplier late rate last 12m = 0.95; share of this supplier's open lines pushed out in the last 30 days = 0.52; supplier workload in the due month vs normal = 2.04 |
+| L042729 | S010 | P0116 | 2025-08-05 | 98% | 1% | +10 / +17 / +23 | new part number = 1; this part's historical slip (days) = 16.17; share of this supplier's open lines pushed out in the last 30 days = 0.33 |
+| L044005 | S025 | P0088 | 2025-09-03 | 98% | 0% | +11 / +16 / +20 | supplier late rate last 12m = 0.96; this part's historical slip (days) = 13.9; share of this supplier's open lines pushed out in the last 30 days = 0.3 |
+| L044390 | S025 | P0097 | 2025-09-11 | 98% | 0% | +11 / +16 / +21 | supplier late rate last 12m = 0.96; this part's historical slip (days) = 14.19; share of this supplier's open lines pushed out in the last 30 days = 0.3 |
+| L043786 | S012 | P0139 | 2025-08-26 | 97% | 1% | +8 / +16 / +23 | new part number = 1; share of this supplier's open lines pushed out in the last 30 days = 0.37; this part's historical slip (days) = 11.64 |
+| L044153 | S048 | P0060 | 2025-09-04 | 95% | 2% | +10 / +16 / +25 | supplier late rate last 12m = 0.83; new part number = 1; this part's historical slip (days) = 13.47 |
+| L043525 | S025 | P0113 | 2025-08-21 | 96% | 0% | +9 / +14 / +17 | supplier late rate last 12m = 0.96; share of this supplier's open lines pushed out in the last 30 days = 0.3; this part's historical slip (days) = 14.66 |
 
 `slip_range` = P10 / P50 / P90 days after the confirmed date.
 
@@ -105,18 +128,18 @@ The supplier has not signalled a problem yet. These are the lines to chase now.
 
 | build_id | product | kit_date | tool_value_musd | p_clear_to_build | expected_delay_days | p_miss_quarter | revenue_at_risk_musd | top_blocking_parts |
 |---|---|---|---|---|---|---|---|---|
-| B00912 | DEP-Y | 2025-09-02 | 5.11 | 0.93 | 0.54 | 0.07 | 0.37 | P0087 (Electrical, S026) 4%; P0008 (Precision Machining, S028) 1%; P0095 (Electrical, S026) 1% |
-| B00909 | IMP-Z | 2025-09-02 | 6.97 | 0.95 | 0.19 | 0.05 | 0.32 | P0118 (Quartz, S002) 2%; P0124 (Vacuum, S019) 1%; P0113 (Robotics, S025) 0% |
-| B00905 | DEP-Y | 2025-08-26 | 5.44 | 0.74 | 1.28 | 0.05 | 0.27 | P0087 (Electrical, S026) 15%; P0008 (Precision Machining, S028) 2%; P0102 (Quartz, S003) 1% |
-| B00900 | DEP-Y | 2025-08-20 | 5.79 | 0.67 | 1.75 | 0.04 | 0.24 | P0087 (Electrical, S026) 13%; P0102 (Quartz, S003) 4%; P0008 (Precision Machining, S028) 3% |
-| B00902 | DEP-Y | 2025-08-26 | 4.59 | 0.85 | 0.90 | 0.05 | 0.21 | P0087 (Electrical, S026) 8%; P0095 (Electrical, S026) 1%; P0008 (Precision Machining, S028) 1% |
-| B00898 | DEP-Y | 2025-08-22 | 4.37 | 0.71 | 1.54 | 0.04 | 0.19 | P0087 (Electrical, S026) 13%; P0102 (Quartz, S003) 2%; P0107 (Gas Delivery, S051) 2% |
-| B00899 | DEP-Y | 2025-08-19 | 4.36 | 0.70 | 1.67 | 0.04 | 0.17 | P0087 (Electrical, S026) 10%; P0102 (Quartz, S003) 4%; P0008 (Precision Machining, S028) 3% |
-| B00906 | IMP-Z | 2025-08-28 | 7.49 | 0.93 | 0.30 | 0.02 | 0.16 | P0118 (Quartz, S002) 2%; P0122 (Ceramics, S022) 1%; P0124 (Vacuum, S019) 1% |
-| B00892 | DEP-Y | 2025-08-19 | 4.10 | 0.79 | 1.30 | 0.04 | 0.15 | P0087 (Electrical, S026) 6%; P0102 (Quartz, S003) 2%; P0008 (Precision Machining, S028) 2% |
-| B00901 | DEP-Y | 2025-08-18 | 4.32 | 0.80 | 1.26 | 0.03 | 0.14 | P0087 (Electrical, S026) 5%; P0102 (Quartz, S003) 2%; P0095 (Electrical, S026) 2% |
-| B00903 | ETCH-X | 2025-08-29 | 6.30 | 0.94 | 0.26 | 0.02 | 0.14 | P0042 (Robotics, S025) 2%; P0068 (Ceramics, S022) 2%; P0048 (Precision Machining, S028) 0% |
-| B00896 | DEP-Y | 2025-08-18 | 4.24 | 0.85 | 1.02 | 0.03 | 0.12 | P0087 (Electrical, S026) 4%; P0095 (Electrical, S026) 2%; P0008 (Precision Machining, S028) 1% |
+| B00912 | DEP-Y | 2025-09-02 | 5.11 | 0.94 | 0.46 | 0.06 | 0.32 | P0087 (Electrical, S026) 4%; P0008 (Precision Machining, S028) 1%; P0095 (Electrical, S026) 1% |
+| B00905 | DEP-Y | 2025-08-26 | 5.44 | 0.82 | 1.03 | 0.05 | 0.26 | P0087 (Electrical, S026) 8%; P0008 (Precision Machining, S028) 1%; P0107 (Gas Delivery, S051) 1% |
+| B00909 | IMP-Z | 2025-09-02 | 6.97 | 0.96 | 0.15 | 0.04 | 0.25 | P0118 (Quartz, S002) 1%; P0124 (Vacuum, S019) 1%; P0113 (Robotics, S025) 0% |
+| B00900 | DEP-Y | 2025-08-20 | 5.79 | 0.73 | 1.55 | 0.04 | 0.23 | P0087 (Electrical, S026) 7%; P0102 (Quartz, S003) 4%; P0107 (Gas Delivery, S051) 3% |
+| B00902 | DEP-Y | 2025-08-26 | 4.59 | 0.89 | 0.79 | 0.04 | 0.20 | P0087 (Electrical, S026) 4%; P0095 (Electrical, S026) 1%; P0107 (Gas Delivery, S051) 1% |
+| B00898 | DEP-Y | 2025-08-22 | 4.37 | 0.77 | 1.33 | 0.04 | 0.18 | P0087 (Electrical, S026) 7%; P0102 (Quartz, S003) 3%; P0107 (Gas Delivery, S051) 2% |
+| B00899 | DEP-Y | 2025-08-19 | 4.36 | 0.75 | 1.50 | 0.04 | 0.17 | P0087 (Electrical, S026) 5%; P0102 (Quartz, S003) 4%; P0107 (Gas Delivery, S051) 3% |
+| B00892 | DEP-Y | 2025-08-19 | 4.10 | 0.81 | 1.22 | 0.04 | 0.15 | P0087 (Electrical, S026) 4%; P0102 (Quartz, S003) 3%; P0095 (Electrical, S026) 2% |
+| B00906 | IMP-Z | 2025-08-28 | 7.49 | 0.93 | 0.26 | 0.02 | 0.14 | P0118 (Quartz, S002) 2%; P0124 (Vacuum, S019) 1%; P0122 (Ceramics, S022) 1% |
+| B00901 | DEP-Y | 2025-08-18 | 4.32 | 0.82 | 1.19 | 0.03 | 0.14 | P0087 (Electrical, S026) 3%; P0102 (Quartz, S003) 3%; P0095 (Electrical, S026) 3% |
+| B00896 | DEP-Y | 2025-08-18 | 4.24 | 0.86 | 0.99 | 0.03 | 0.11 | P0087 (Electrical, S026) 3%; P0095 (Electrical, S026) 2%; P0102 (Quartz, S003) 2% |
+| B00903 | ETCH-X | 2025-08-29 | 6.30 | 0.94 | 0.20 | 0.01 | 0.09 | P0042 (Robotics, S025) 2%; P0068 (Ceramics, S022) 2%; P0073 (RF Power, S013) 0% |
 
 ### Expedite list: PO lines ranked by the revenue that expediting them alone would protect
 
@@ -126,18 +149,18 @@ when another late part would still hold the build.
 
 | po_line_id | kind | build_id | part_id | commodity | supplier_id | p_blocks_build | revenue_driven_musd | revenue_saved_if_expedited_musd |
 |---|---|---|---|---|---|---|---|---|
-| L042731 | open PO | B00909 | P0118 | Quartz | S002 | 0.019 | 0.136 | 0.136 |
-| L042469 | open PO | B00903 | P0068 | Ceramics | S022 | 0.018 | 0.082 | 0.082 |
-| L042906 | open PO | B00912 | P0008 | Precision Machining | S028 | 0.013 | 0.069 | 0.069 |
-| L042590 | open PO | B00906 | P0118 | Quartz | S002 | 0.024 | 0.067 | 0.067 |
-| L042876 | open PO | B00912 | P0087 | Electrical | S026 | 0.043 | 0.220 | 0.041 |
-| L042596 | open PO | B00906 | P0124 | Vacuum | S019 | 0.008 | 0.037 | 0.037 |
-| L042737 | open PO | B00909 | P0124 | Vacuum | S019 | 0.005 | 0.038 | 0.035 |
-| L042030 | open PO | B00894 | P0087 | Electrical | S026 | 0.035 | 0.069 | 0.032 |
-| L042124 | open PO | B00896 | P0087 | Electrical | S026 | 0.041 | 0.085 | 0.032 |
-| L042726 | open PO | B00909 | P0113 | Robotics | S025 | 0.005 | 0.035 | 0.031 |
-| L042735 | open PO | B00909 | P0122 | Ceramics | S022 | 0.004 | 0.031 | 0.031 |
-| L041654 | open PO | B00886 | P0087 | Electrical | S026 | 0.043 | 0.034 | 0.028 |
+| L042731 | open PO | B00909 | P0118 | Quartz | S002 | 0.012 | 0.084 | 0.084 |
+| L042737 | open PO | B00909 | P0124 | Vacuum | S019 | 0.008 | 0.056 | 0.056 |
+| L042469 | open PO | B00903 | P0068 | Ceramics | S022 | 0.017 | 0.054 | 0.054 |
+| L042590 | open PO | B00906 | P0118 | Quartz | S002 | 0.015 | 0.049 | 0.049 |
+| L042906 | open PO | B00912 | P0008 | Precision Machining | S028 | 0.009 | 0.043 | 0.043 |
+| L042596 | open PO | B00906 | P0124 | Vacuum | S019 | 0.014 | 0.041 | 0.041 |
+| L042367 | open PO | B00901 | P0095 | Electrical | S026 | 0.026 | 0.071 | 0.039 |
+| L042132 | open PO | B00896 | P0095 | Electrical | S026 | 0.025 | 0.057 | 0.038 |
+| L042038 | open PO | B00894 | P0095 | Electrical | S026 | 0.022 | 0.042 | 0.029 |
+| L042726 | open PO | B00909 | P0113 | Robotics | S025 | 0.004 | 0.031 | 0.028 |
+| L042496 | open PO | B00904 | P0118 | Quartz | S002 | 0.011 | 0.025 | 0.025 |
+| L041944 | open PO | B00892 | P0095 | Electrical | S026 | 0.023 | 0.064 | 0.023 |
 
 ### Backtest from 2025-07-07: what actually happened next
 
@@ -148,22 +171,22 @@ plus each supplier's average slip, and two calendar rules (days to the kit date,
 |---|---|
 | builds | 85 |
 | builds slipped | 51 |
-| AUC simulation | 0.564 |
+| AUC simulation | 0.589 |
 | AUC confirmed dates | 0.675 |
 | AUC supplier-average dates | 0.658 |
 | AUC days to kit date | 0.373 |
-| Brier simulation | 0.368 |
-| predicted slip rate | 0.231 |
+| Brier simulation | 0.365 |
+| predicted slip rate | 0.227 |
 | actual slip rate | 0.600 |
 | flagged by confirmed dates | 1 |
-| flagged by simulation (P>=0.5) | 8 |
-| blocking part in top 3, simulation | 0.373 |
+| flagged by simulation (P>=0.5) | 10 |
+| blocking part in top 3, simulation | 0.490 |
 | blocking part in top 3, confirmed dates | 0.569 |
 | blocking part in top 3, supplier-average dates | 0.392 |
 | quarter misses | 3 |
 | misses caught in top 10, simulation | 2 |
 | misses caught in top 10, least days to quarter-end | 3 |
-| revenue at risk predicted ($M) | 2.771 |
+| revenue at risk predicted ($M) | 2.482 |
 | revenue actually slipped ($M) | 20.760 |
 
 ### Same backtest repeated from 6 different dates
@@ -174,30 +197,30 @@ One date with under 100 builds proves little, so the whole chain is retrained an
 |---|---|---|---|---|---|---|
 | builds | 46.00 | 68.00 | 95.00 | 106.00 | 85.00 | 102.00 |
 | builds slipped | 23.00 | 27.00 | 54.00 | 62.00 | 51.00 | 86.00 |
-| AUC simulation | 0.56 | 0.73 | 0.72 | 0.63 | 0.56 | 0.76 |
+| AUC simulation | 0.56 | 0.75 | 0.73 | 0.72 | 0.59 | 0.80 |
 | AUC confirmed dates | 0.80 | 0.31 | 0.42 | 0.80 | 0.68 | 0.36 |
 | AUC supplier-average dates | 0.77 | 0.49 | 0.37 | 0.68 | 0.66 | 0.37 |
 | AUC days to kit date | 0.20 | 0.67 | 0.79 | 0.27 | 0.37 | 0.66 |
-| Brier simulation | 0.40 | 0.28 | 0.33 | 0.38 | 0.37 | 0.33 |
-| predicted slip rate | 0.12 | 0.14 | 0.23 | 0.21 | 0.23 | 0.40 |
+| Brier simulation | 0.40 | 0.28 | 0.34 | 0.34 | 0.37 | 0.31 |
+| predicted slip rate | 0.12 | 0.14 | 0.22 | 0.23 | 0.23 | 0.41 |
 | actual slip rate | 0.50 | 0.40 | 0.57 | 0.58 | 0.60 | 0.84 |
 | flagged by confirmed dates | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | 0.00 |
-| flagged by simulation (P>=0.5) | 1.00 | 1.00 | 8.00 | 1.00 | 8.00 | 32.00 |
-| blocking part in top 3, simulation | 0.74 | 0.07 | 0.15 | 0.63 | 0.37 | 0.27 |
+| flagged by simulation (P>=0.5) | 1.00 | 1.00 | 8.00 | 5.00 | 10.00 | 32.00 |
+| blocking part in top 3, simulation | 0.83 | 0.11 | 0.19 | 0.73 | 0.49 | 0.28 |
 | blocking part in top 3, confirmed dates | 0.83 | 0.30 | 0.59 | 0.82 | 0.57 | 0.44 |
 | blocking part in top 3, supplier-average dates | 0.57 | 0.04 | 0.15 | 0.89 | 0.39 | 0.28 |
 | quarter misses | 0.00 | 0.00 | 6.00 | 0.00 | 3.00 | 13.00 |
 | misses caught in top 10, simulation | 0.00 | 0.00 | 4.00 | 0.00 | 2.00 | 9.00 |
 | misses caught in top 10, least days to quarter-end | 0.00 | 0.00 | 5.00 | 0.00 | 3.00 | 10.00 |
-| revenue at risk predicted ($M) | 0.34 | 3.50 | 14.68 | 3.44 | 2.77 | 13.31 |
+| revenue at risk predicted ($M) | 0.28 | 3.38 | 11.76 | 3.40 | 2.48 | 11.78 |
 | revenue actually slipped ($M) | 0.00 | 0.00 | 29.48 | 0.00 | 20.76 | 61.19 |
 
 Does "40% risk" mean 40%? All dates together:
 
 | P(slip) | builds | predicted | actual |
 |---|---|---|---|
-| (-0.001, 0.2] | 276 | 0.10 | 0.48 |
-| (0.2, 0.4] | 136 | 0.29 | 0.69 |
-| (0.4, 0.6] | 53 | 0.47 | 0.81 |
-| (0.6, 0.8] | 25 | 0.69 | 0.88 |
-| (0.8, 1.0] | 12 | 0.87 | 1.00 |
+| (-0.001, 0.2] | 277 | 0.10 | 0.45 |
+| (0.2, 0.4] | 132 | 0.29 | 0.70 |
+| (0.4, 0.6] | 51 | 0.48 | 0.90 |
+| (0.6, 0.8] | 29 | 0.69 | 0.90 |
+| (0.8, 1.0] | 13 | 0.87 | 1.00 |

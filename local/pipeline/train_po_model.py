@@ -1,11 +1,11 @@
 """Step 3 - Train and evaluate the PO delivery-risk models (use case 1).
 
 Models (LightGBM):
-  * classifier  -> P(part arrives > 7 days after the current confirmed date)
+  * two classifiers -> P(part arrives > 7 days, > 30 days after the current confirmed date)
   * quantile regressors at P10 / P50 / P90 -> a range of likely slip, which use case 2 needs
 
 Validation is strictly time-based: train on older snapshots whose labels were known at the
-cutoff, test on later snapshots. Results are compared to two baselines a planner already has.
+cutoff, test on later snapshots. Results are compared to what a planner can do without ML.
 """
 import lightgbm as lgb
 import numpy as np
@@ -13,7 +13,7 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score, brier_score_loss, mean_absolute_error
 
 from config import (TODAY, TEST_START, TEST_END, OUT_DIR, DATA_DIR, SEED,
-                    LABEL_MATURITY_DAYS, LATE_THRESHOLD_DAYS)
+                    LABEL_MATURITY_DAYS, LATE_THRESHOLD_DAYS, VERY_LATE_DAYS, WATCH_WINDOW)
 from features import load_erp, build_snapshots, FEATURES, READABLE
 
 QUANTILES = [0.1, 0.5, 0.9]
@@ -28,7 +28,10 @@ def set_threads(n):
 
 def fit_models(train, quantiles=QUANTILES, classifier=True):
     X, y = train[FEATURES], train.slip_vs_confirmed
-    models = {"late": lgb.LGBMClassifier(**PARAMS).fit(X, train.is_late.astype(int))} if classifier else {}
+    models = {}
+    if classifier:
+        for name, days in (("late", LATE_THRESHOLD_DAYS), ("very_late", VERY_LATE_DAYS)):
+            models[name] = lgb.LGBMClassifier(**PARAMS).fit(X, (y > days).astype(int))
     for q in quantiles:
         models[q] = lgb.LGBMRegressor(objective="quantile", alpha=q, **PARAMS).fit(X, y)
     return models
@@ -37,9 +40,12 @@ def fit_models(train, quantiles=QUANTILES, classifier=True):
 def predict(models, df, widen=0.0):
     """widen = conformal adjustment (days) added on both sides of the P10-P90 interval."""
     out = pd.DataFrame(index=df.index)
-    out["p_late"] = models["late"].predict_proba(df[FEATURES])[:, 1]
-    qs = np.column_stack([models[q].predict(df[FEATURES]) for q in QUANTILES])
-    qs.sort(axis=1)                         # guard against quantile crossing
+    X = df[FEATURES]
+    out["p_late"] = models["late"].predict_proba(X)[:, 1]
+    out["p_very_late"] = np.minimum(models["very_late"].predict_proba(X)[:, 1], out.p_late)
+    qs = np.column_stack([models[q].predict(X) if q in models else np.full(len(X), np.nan) for q in QUANTILES])
+    if all(q in models for q in QUANTILES):
+        qs.sort(axis=1)                     # guard against quantile crossing
     out["slip_p10"], out["slip_p50"], out["slip_p90"] = qs.T
     out["slip_p10"] -= widen
     out["slip_p90"] += widen
@@ -102,41 +108,108 @@ def test_window(last_date, k=0, weeks=13):
     return end - pd.Timedelta(weeks=weeks - 1), end
 
 
-def rolling_po_backtest(snaps, last_date, folds=4):
-    """Repeat the out-of-time test on several earlier quarters: is the result stable?"""
-    rows = []
+def rolling_po_backtest(snaps, changes, last_date, folds=4, latest=None):
+    """Repeat the out-of-time test on several earlier quarters: is the result stable?
+
+    Returns the model scores and the watch-list test (riskiest 5%), one row per quarter each.
+    `latest` = (train, test, models) of the newest quarter, if they exist already."""
+    rows, lists = [], []
     for k in range(folds):
         start, end = test_window(last_date, k)
-        train, test = time_split(snaps, start, end, last_date)
-        if len(test) < 500 or train.snapshot_date.nunique() < 26:
-            break
-        metrics = evaluate(train, test, fit_models(train), 0.0)[0]
+        if k == 0 and latest:
+            train, test, models = latest
+        else:
+            train, test = time_split(snaps, start, end, last_date)
+            if len(test) < 500 or train.snapshot_date.nunique() < 26:
+                break
+            models = fit_models(train, [0.5])
+        metrics = evaluate(train, test, models, 0.0)[0]
         conf, sup, ml = (metrics.iloc[i] for i in range(3))
-        rows.append({"test quarter": f"{start.date()} to {end.date()}", "test rows": len(test),
-                     "late rate": test.is_late.mean(), "MAE confirmed": conf["MAE days"],
+        quarter = f"{start.date()} to {end.date()}"
+        rows.append({"test quarter": quarter, "test rows": len(test), "late rate": test.is_late.mean(),
+                     "not received yet": (~(test.received_date <= last_date)).mean(), "MAE confirmed": conf["MAE days"],
                      "MAE supplier avg": sup["MAE days"], "MAE model": ml["MAE days"],
                      "AUC supplier avg": sup["AUC late"], "AUC model": ml["AUC late"],
                      "precision top10%": ml["precision top10%"]})
-    return pd.DataFrame(rows)
+        lists.append(evaluate_watch_list(train, test, models, changes, [0.05]).assign(**{"test quarter": quarter}))
+    return pd.DataFrame(rows), pd.concat(lists, ignore_index=True) if lists else pd.DataFrame()
 
 
 def top_reasons(model, df, k=3):
     """Per-row SHAP values from LightGBM -> the k features pushing risk up the most."""
     contrib = model.predict(df[FEATURES], pred_contrib=True)[:, :-1]
+    values = [df[f].tolist() for f in FEATURES]          # plain Python numbers, also for 32-bit columns
     reasons = []
-    for i in range(len(df)):
-        idx = np.argsort(-contrib[i])[:k]
+    for i, best in enumerate(np.argsort(-contrib, axis=1)[:, :k]):
         txt = []
-        for j in idx:
-            if contrib[i, j] <= 0:
-                continue
-            f = FEATURES[j]
-            v = df[f].iloc[i]
+        for j in best[contrib[i, best] > 0]:
+            v = values[j][i]
             if isinstance(v, float):
-                v = int(v) if v.is_integer() else round(v, 2)
-            txt.append(f"{READABLE.get(f, f)} = {v}")
+                v = "unknown" if np.isnan(v) else int(v) if v.is_integer() else round(v, 2)
+            txt.append(f"{READABLE.get(FEATURES[j], FEATURES[j])} = {v}")
         reasons.append("; ".join(txt))
     return reasons
+
+
+def own_plant(df):
+    """SAP stock transfers: the "supplier" is one of our own plants."""
+    return df.supplier_id.astype(str).str.startswith("PLANT-")
+
+
+def can_still_act(df):
+    """Lines worth a call today: due in WATCH_WINDOW, not shipped in full yet, from an outside supplier."""
+    return df.days_to_confirmed_due.between(*WATCH_WINDOW) & (df.shipped_stage < 2) & ~own_plant(df)
+
+
+def watch_list(df, score):
+    """The buyer's list, riskiest first. One row per supplier and part (its riskiest line): that is one phone call."""
+    rows = df[can_still_act(df)]
+    order = pd.DataFrame({"score": -score[rows.index], "due": rows.days_to_confirmed_due}).sort_values(["score", "due"], kind="stable")
+    return rows.loc[order.index].drop_duplicates(["supplier_id", "part_id"])
+
+
+def simple_rule(train, test, late):
+    """What an analyst can do without ML: how often lines of the same supplier, with the same shipping status and
+    time to the due date, were late before. Groups with little data lean towards the next larger group."""
+    def groups(df):
+        due = pd.cut(df.days_to_confirmed_due, [-np.inf, -1, 14, 30, 60, 90, np.inf], labels=False)
+        return pd.DataFrame({"supplier": df.supplier_id.astype(str), "shipped": df.shipped_stage, "due": due})
+    past, now, rate = groups(train), groups(test), late.mean()
+    for cols in (["supplier"], ["supplier", "shipped"], ["supplier", "shipped", "due"]):
+        seen = late.astype(float).groupby([past[c] for c in cols]).agg(["sum", "size"])
+        seen = now.merge(seen, left_on=cols, right_index=True, how="left")[["sum", "size"]].fillna(0)
+        rate = (seen["sum"] + 50 * rate) / (seen["size"] + 50)
+    return rate
+
+
+def days_of_warning(rows, changes):
+    """Days from the forecast until SAP shows the first sign of trouble: the date is moved to a later day, or it passes."""
+    moved = changes.loc[(changes.push_days > 0) & changes.po_line_id.isin(rows.po_line_id), ["po_line_id", "change_date"]]
+    moved = rows[["po_line_id", "snapshot_date"]].reset_index(names="row").merge(moved, on="po_line_id")
+    first_move = moved[moved.change_date > moved.snapshot_date].groupby("row").change_date.min().reindex(rows.index)
+    return (first_move.fillna(rows.confirmed_date_asof).clip(upper=rows.confirmed_date_asof) - rows.snapshot_date).dt.days
+
+
+def evaluate_watch_list(train, test, models, changes, shares=(0.01, 0.05, 0.10, 0.25)):
+    """If buyers had received the riskiest x% of the watch list every week of the test: how many of those lines
+    really came late? Compared with the same list made with the simple rule, and with all lines it could contain."""
+    p, very_late = predict(models, test), test.slip_vs_confirmed > VERY_LATE_DAYS
+    scores = {"model": p.p_late + p.p_very_late,
+              "simple rule": simple_rule(train, test, train.is_late)
+              + simple_rule(train, test, train.slip_vs_confirmed > VERY_LATE_DAYS)}
+    lists = {name: [watch_list(week, score) for _, week in test.groupby("snapshot_date")] for name, score in scores.items()}
+    everything = test.index[can_still_act(test)]
+    rows = []
+    for share in shares:
+        top = {name: [w.index[:max(1, round(share * len(w)))] for w in weeks if len(w)] for name, weeks in lists.items()}
+        top = {name: np.concatenate(weeks) if weeks else [] for name, weeks in top.items()} | {"all lines": everything}
+        hits = test.loc[top["model"]]
+        r = {"list": f"riskiest {share:.0%}", "rows checked": len(hits)}
+        for label, late in (("late", test.is_late), ("very late", very_late)):
+            r.update({f"{label}: {name}": late.loc[idx].mean() for name, idx in top.items()})
+        r["days of warning"] = days_of_warning(hits[hits.is_late == 1], changes).median()
+        rows.append(r)
+    return pd.DataFrame(rows)
 
 
 def precision_recall_at_top(y, score, frac=0.10):
@@ -194,7 +267,7 @@ def evaluate_by_timing(train, test, models, widen):
               "due in 31-90 days": due.between(31, 90), "due in > 90 days": due > 90}
     if (test.shipped_stage > 0).any():                                   # SAP data with shipping notices
         groups["not yet due, not shipped in full yet"] = (due >= 0) & (test.shipped_stage < 2)
-    transfer = test.supplier_id.astype(str).str.startswith("PLANT-")     # SAP stock transfers between own plants
+    transfer = own_plant(test)
     if transfer.any():
         groups["not yet due, outside suppliers only"] = (due >= 0) & ~transfer
     rows = []
@@ -232,6 +305,8 @@ def main():
     print(metrics.round(3).to_string(index=False))
     print(evaluate_by_timing(train, test, models, widen).round(3).to_string(index=False))
     print(f"    P10-P90 coverage: raw {raw_cov:.1%} -> conformal (+/-{widen:.1f}d) {coverage:.1%} (target 80%)")
+    watch_test = evaluate_watch_list(train, test, models, ch)
+    print(watch_test.round(3).to_string(index=False))
 
     # --- final model: all labeled history, labels as known today ---
     final_train = mature(snaps, TODAY)
@@ -243,17 +318,20 @@ def main():
     scored["predicted_arrival_p50"] = scored.confirmed_date_asof + pd.to_timedelta(
         scored.slip_p50.round(), unit="D")
     scored["top_reasons"] = top_reasons(final["late"], open_now)
+    watch = watch_list(scored, scored.p_late + scored.p_very_late)
     keep = ["po_line_id", "build_id", "part_id", "supplier_id", "region", "commodity", "qty",
-            "need_date", "confirmed_date_asof", "p_late", "slip_p10", "slip_p50", "slip_p90",
+            "need_date", "confirmed_date_asof", "p_late", "p_very_late", "slip_p10", "slip_p50", "slip_p90",
             "predicted_arrival_p50", "top_reasons"]
     scored[keep].to_csv(DATA_DIR / "scored_open_po_lines.csv", index=False)
-    print(f"    scored {len(scored):,} open PO lines as of {TODAY.date()}")
+    watch[keep].to_csv(DATA_DIR / "watch_list.csv", index=False)
+    print(f"    scored {len(scored):,} open PO lines as of {TODAY.date()}; {len(watch):,} supplier + part rows on the watch list")
 
     OUT_DIR.mkdir(exist_ok=True)
-    rolling = rolling_po_backtest(snaps, TODAY)
+    rolling, rolling_watch = rolling_po_backtest(snaps, ch, TODAY)
     print(rolling.round(3).to_string(index=False))
-    return dict(metrics=metrics, rolling=rolling, coverage=coverage, raw_coverage=raw_cov, widen=widen, calib=calib, importance=imp,
-                n_train=len(train), n_test=len(test), scored=scored[keep])
+    print(rolling_watch.round(3).to_string(index=False))
+    return dict(metrics=metrics, rolling=rolling, watch_test=watch_test, rolling_watch=rolling_watch, coverage=coverage, raw_coverage=raw_cov, widen=widen, calib=calib, importance=imp,
+                n_train=len(train), n_test=len(test), scored=scored[keep], watch=watch[keep])
 
 
 if __name__ == "__main__":

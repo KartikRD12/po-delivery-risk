@@ -23,6 +23,8 @@ TEST_END = pd.Timestamp("2025-03-31")       # test labels must be known by TODAY
 LABEL_MATURITY_DAYS = 45
 
 LATE_THRESHOLD_DAYS = 7      # "late" = arrives > 7 days after the current confirmed date
+VERY_LATE_DAYS = 30          # "very late": a second alarm, for when most lines slip a week or more
+WATCH_WINDOW = (15, 90)      # buyer watch list: due in 15 to 90 days, so there is still time to act
 KITTING_LEAD_DAYS = 7        # parts must be on hand this many days before the build starts
 PLANNING_BUFFER_DAYS = 28   # MRP asks suppliers to deliver this many days before the kit date
 BUILD_TO_SHIP_DAYS = 21      # build + test time before a tool ships (revenue recognised at ship)

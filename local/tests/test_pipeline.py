@@ -25,7 +25,7 @@ def tiny_po(n=300, seed=0):
         "original_promise": promise, "ack_date": created + pd.Timedelta(days=5),
         "received_date": promise + pd.to_timedelta(rng.integers(-5, 40, n), unit="D"),
         "quoted_lead_days": 60, "unit_cost": 10.0, "log_unit_cost": 2.4, "complexity": 0.5,
-        "is_new_part": 0, "single_source": 0, "region": "US", "commodity": "X"})
+        "is_new_part": 0, "single_source": 0, "region": "US", "commodity": "X", "po_type": "NB"})
     po["hist_slip"] = (po.received_date - po.original_promise).dt.days
     ch = po.sample(100, random_state=1)[["po_line_id", "created_date", "original_promise"]]
     ch = ch.assign(change_date=ch.created_date + pd.Timedelta(days=20), push_days=10,
@@ -142,7 +142,7 @@ def test_shipping_notices_count_only_from_the_day_they_are_known():
     po = pd.DataFrame({"po_line_id": ["L"], "part_id": "P", "supplier_id": "S", "created_date": D("2025-04-01"),
                        "original_promise": D("2025-06-10"), "ack_date": pd.NaT, "received_date": D("2025-06-20"),
                        "first_ship_date": D("2025-05-05"), "full_ship_date": D("2025-06-02"), "quoted_lead_days": 60.0,
-                       "hist_slip": 10.0, "is_new_part": 0, "single_source": 0, "region": "US", "commodity": "X",
+                       "hist_slip": 10.0, "is_new_part": 0, "single_source": 0, "region": "US", "commodity": "X", "po_type": "NB",
                        "complexity": 0.5, "log_unit_cost": 1.0, "qty": 1.0, "need_date": D("2025-06-10")})
     changes = pd.DataFrame({"po_line_id": pd.Series(dtype=str), "change_date": pd.Series(dtype="datetime64[ns]"),
                             "push_days": pd.Series(dtype=int), "new_confirmed_date": pd.Series(dtype="datetime64[ns]")})
@@ -161,3 +161,43 @@ def test_trusting_the_date_never_means_arrival_in_the_past(monkeypatch):
     monkeypatch.setitem(tpm.PARAMS, "n_estimators", 5)
     metrics = tpm.evaluate(test, test, tpm.fit_models(test), 0.0)[0]
     assert metrics["MAE days"][0] == (10 * 20 + 5 * 20) / n              # 40 late but known 30 of them; 5 late
+
+
+def test_trouble_signals_come_from_the_open_lines():
+    """S1 has 4 open lines on 1 June: one 10 days overdue, one pushed out in May, one pushed out in January, one fine."""
+    asof, due = D("2025-06-01"), pd.to_datetime(["2025-05-22", "2025-07-01", "2025-07-01", "2025-07-01", "2025-07-01"])
+    po = pd.DataFrame({"po_line_id": list("ABCDE"), "part_id": ["P1", "P1", "P2", "P2", "P1"], "supplier_id": ["S1"] * 4 + ["S2"],
+                       "created_date": D("2025-01-01"), "original_promise": due, "ack_date": pd.NaT, "received_date": pd.NaT,
+                       "quoted_lead_days": 60.0, "hist_slip": np.nan, "is_new_part": 0, "single_source": 0, "region": "US",
+                       "commodity": "X", "po_type": "NB", "complexity": 0.5, "log_unit_cost": 1.0, "qty": 1.0, "need_date": due})
+    po["received_date"] = pd.to_datetime(po.received_date)
+    changes = pd.DataFrame({"po_line_id": ["B", "C", "E"], "change_date": pd.to_datetime(["2025-05-20", "2025-01-20", "2025-05-20"]),
+                            "push_days": [14, 14, -14], "new_confirmed_date": D("2025-07-15")})
+    s = features.build_snapshots(po, changes, [asof]).set_index("po_line_id")
+    assert list(s.sup_overdue_share) == [0.25] * 4 + [0]
+    assert list(s.sup_pushed_share_30d) == [0.25] * 4 + [0]                   # E moved to an earlier date: no push-out
+    assert list(s.part_most_overdue_days) == [10, 10, 0, 0, 10]
+
+
+def test_watch_list_holds_only_what_a_buyer_can_still_save():
+    lines = pd.DataFrame({"supplier_id": ["S1", "S1", "S1", "S2", "PLANT-2000", "S3", "S4", "S5"],
+                          "part_id": ["P1", "P1", "P2", "P1", "P1", "P1", "P1", "P1"], "shipped_stage": [0, 1, 0, 2, 0, 0, 0, 0],
+                          "days_to_confirmed_due": [20, 15, 90, 30, 30, 14, 91, 40]}, index=range(10, 18))
+    score = pd.Series([.1, .9, .5, .9, .9, .9, .9, .6], index=lines.index)
+    # 10: same supplier and part as 11 | 13: shipped | 14: own plant | 15: too soon | 16: too far away
+    assert list(tpm.watch_list(lines, score).index) == [11, 17, 12]
+
+
+def test_days_of_warning_end_when_the_date_moves_or_passes():
+    rows = pd.DataFrame({"po_line_id": list("abc"), "snapshot_date": D("2025-01-06"), "confirmed_date_asof": D("2025-02-05")}, index=[7, 3, 9])
+    changes = pd.DataFrame({"po_line_id": list("aabb"), "push_days": [5, 5, -5, 9],
+                            "change_date": pd.to_datetime(["2025-01-01", "2025-01-16", "2025-01-10", "2025-03-01"])})
+    assert tpm.days_of_warning(rows, changes).to_dict() == {7: 10, 3: 30, 9: 30}
+
+
+def test_simple_rule_uses_the_past_of_the_same_supplier():
+    train = pd.DataFrame({"supplier_id": ["S1"] * 200 + ["S2"] * 200, "shipped_stage": 0, "days_to_confirmed_due": 20})
+    late = pd.Series([1] * 180 + [0] * 20 + [0] * 200)
+    test = pd.DataFrame({"supplier_id": ["S2", "NEW", "S1"], "shipped_stage": 0, "days_to_confirmed_due": 25}, index=[5, 1, 3])
+    rate = tpm.simple_rule(train, test, late)
+    assert list(rate.index) == [5, 1, 3] and rate[5] < 0.02 and rate[1] == late.mean() and 0.88 < rate[3] < 0.9

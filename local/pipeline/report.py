@@ -1,7 +1,8 @@
 """Step 5 - Write outputs/results.md from the model and simulation results."""
 import pandas as pd
 
-from config import OUT_DIR, TODAY, HORIZON_WEEKS, N_SIMS, PLANNING_BUFFER_DAYS
+from config import (OUT_DIR, TODAY, HORIZON_WEEKS, N_SIMS, PLANNING_BUFFER_DAYS, LATE_THRESHOLD_DAYS,
+                    VERY_LATE_DAYS, WATCH_WINDOW)
 
 
 def md_table(df, floatfmt="{:.2f}", index=False):
@@ -25,15 +26,16 @@ def write_report(m1, m2, m3=None):
     s = m2["stats"]
     b = m2["builds"]
     def fmt(df):
-        return df.assign(p_late=df.p_late.map("{:.0%}".format),
+        return df.assign(p_late=df.p_late.map("{:.0%}".format), p_very_late=df.p_very_late.map("{:.0%}".format),
                          slip_range=[f"{a:+.0f} / {c:+.0f} / {d:+.0f}" for a, c, d in
                                      zip(df.slip_p10, df.slip_p50, df.slip_p90)])
     scored = m1["scored"]
     due_in = (scored.confirmed_date_asof - TODAY).dt.days
     risk = fmt(scored.sort_values("p_late", ascending=False).head(10))
-    early = fmt(scored[due_in > 14].sort_values("p_late", ascending=False).head(10))
     n_overdue = int((due_in < 0).sum())
-    n_early_flags = int(((due_in > 14) & (scored.p_late >= 0.5)).sum())
+    watch = m1["watch"]
+    quarters = m1["rolling_watch"]
+    quarters = quarters[["test quarter", *quarters.columns.drop("test quarter")]]
     top_builds = b.sort_values("revenue_at_risk_musd", ascending=False).head(12)
     exp = m2["expedite"].dropna(subset=["po_line_id"]).head(12)
 
@@ -77,6 +79,19 @@ Target = days the part arrives after the supplier's confirmed date known on that
 
 {md_table(m1['rolling'], "{:.3f}")}
 
+### Watch-list test: what if buyers had received the riskiest lines every week?
+
+The watch list holds the lines where a call can still help: due in {WATCH_WINDOW[0]} to {WATCH_WINDOW[1]} days and not shipped yet, one row per
+supplier and part. The table shows how many of the listed lines really came late (more than {LATE_THRESHOLD_DAYS} days) or very late
+(more than {VERY_LATE_DAYS} days). "Simple rule" is the same list made without ML, from the past of the same supplier. "Days of
+warning": until the date was moved or passed in the ERP (median of the lines that came late).
+
+{md_table(m1['watch_test'], "{:.3f}")}
+
+The riskiest 5% in earlier quarters:
+
+{md_table(quarters, "{:.3f}")}
+
 ### Calibration (does "30% risk" mean 30%?)
 
 {md_table(m1['calib'], "{:.2f}", index=True)}
@@ -92,12 +107,12 @@ so buyers probably know about them. The model's value is estimating *how much la
 
 {md_table(risk[['po_line_id', 'supplier_id', 'commodity', 'confirmed_date_asof', 'p_late', 'slip_range', 'top_reasons']])}
 
-### Early warnings: risky lines that still look fine (due in more than 14 days)
+### Watch list for buyers: top 10 of {len(watch)} rows
 
-The supplier has not signalled a problem yet. These are the lines to chase now.
-{n_early_flags} lines due in more than 14 days have P(late) >= 50%.
+These lines still look fine: the date is at least {WATCH_WINDOW[0]} days away. They are the ones to chase now.
+{int((watch.p_late >= 0.5).sum())} rows have P(late) >= 50%.
 
-{md_table(early[['po_line_id', 'supplier_id', 'commodity', 'confirmed_date_asof', 'p_late', 'slip_range', 'top_reasons']])}
+{md_table(fmt(watch.head(10))[['po_line_id', 'supplier_id', 'part_id', 'confirmed_date_asof', 'p_late', 'p_very_late', 'slip_range', 'top_reasons']])}
 
 `slip_range` = P10 / P50 / P90 days after the confirmed date.
 

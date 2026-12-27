@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # PO delivery risk + clear-to-build on SAP ECC (Databricks)
+# MAGIC # PO delivery risk (+ optional clear-to-build) on SAP ECC (Databricks)
 # MAGIC
 # MAGIC This notebook runs the same method as `local/run_all.py`, but on **real SAP ECC tables** instead of
 # MAGIC synthetic data. It reuses the code in `local/pipeline/` unchanged:
@@ -10,12 +10,14 @@
 # MAGIC | 1 | Read SAP tables from the `rd_ecc` schema with Spark | this notebook |
 # MAGIC | 2 | Rebuild PO schedule lines, date-change history, receipts, builds, requirements, stock | this notebook |
 # MAGIC | 3 | Weekly point-in-time snapshots | `local/pipeline/features.py` |
-# MAGIC | 4 | Late-risk + P10/P50/P90 models, time-based test, conformal calibration | `local/pipeline/train_po_model.py` |
-# MAGIC | 5 | Monte Carlo clear-to-build + value at risk | `local/pipeline/clear_to_build.py` |
-# MAGIC | 6 | Save results as Delta tables + MLflow run | this notebook |
+# MAGIC | 4 | Models for "more than 7 / 30 days late" and the delay range, tested on past quarters | `local/pipeline/train_po_model.py` |
+# MAGIC | 5 | **Watch list for buyers** (use case 1) | `local/pipeline/train_po_model.py` |
+# MAGIC | 6 | Optional: Monte Carlo clear-to-build + value at risk (use case 2) | `local/pipeline/clear_to_build.py` |
+# MAGIC | 7 | Save results as Delta tables + MLflow run | this notebook |
 # MAGIC
 # MAGIC **SAP tables used** (ECC standard names): EKKO, EKPO, EKET, EKES, EKBE, CDHDR, CDPOS, LFA1, MARA,
-# MAGIC MARC, MARD, MBEW, EINA, EINE, EORD, AUFK, AFKO, AFPO, RESB. Optional: T001K, T001, TCURX (currency).
+# MAGIC MARC, EINA, EINE. Use case 2 also reads MARD, MBEW, EORD, AUFK, AFKO, AFPO, RESB. Optional: T024 (names of
+# MAGIC the buyer groups), T001K, T001, TCURX (currency).
 # MAGIC
 # MAGIC **How to run:** put the whole repo in a Databricks Git folder, open `dbx/sap_ecc_databricks.py`,
 # MAGIC attach serverless compute or a single-user cluster (Runtime ML 15.4 LTS or newer), set the widgets at
@@ -23,7 +25,7 @@
 # MAGIC
 # MAGIC **Past as-of dates:** the PO model can be replayed for any past date, because SAP keeps dated
 # MAGIC history for POs. The clear-to-build part cannot: stock, requirements and production orders only
-# MAGIC show today's state. It is skipped for past dates unless `simulate_builds` = `yes`, which is only
+# MAGIC show today's state. With `simulate_builds` = `auto` it is skipped for past dates; `yes` is only
 # MAGIC right when the `rd_ecc` tables are themselves a copy from that date.
 
 # COMMAND ----------
@@ -56,8 +58,8 @@ dbutils.widgets.text("as_of_date", "", "As-of date YYYY-MM-DD (blank = today)")
 dbutils.widgets.text("lookback_years", "3", "Years of PO history to use")
 dbutils.widgets.text("horizon_weeks", "12", "Clear-to-build horizon (weeks)")
 dbutils.widgets.text("n_sims", "2000", "Monte Carlo runs")
-dbutils.widgets.text("max_training_rows", "1500000", "Snapshot rows to keep (lower = less memory)")
-dbutils.widgets.text("simulate_builds", "auto", "Clear-to-build: auto (only if as-of is current) / yes / no")
+dbutils.widgets.text("max_training_rows", "500000", "Snapshot rows to keep (lower = less memory)")
+dbutils.widgets.text("simulate_builds", "no", "Use case 2, clear-to-build: no / auto (only if as-of is current) / yes")
 dbutils.widgets.text("confirmation_types", "AB,LA", "Supplier confirmation types to use (EKES-EBTYP)")
 dbutils.widgets.text("fx_to_usd", "", "Currency rates to USD, e.g. EUR:1.08,JPY:0.0067")
 dbutils.widgets.text("dead_po_days", "180", "Ignore PO lines never received this many days after due")
@@ -87,14 +89,14 @@ RUN_DAY = pd.Timestamp.today().normalize()
 AS_OF = pd.Timestamp(as_of_text) if as_of_text else RUN_DAY   # weekly snapshots count back from here
 if AS_OF > RUN_DAY:
     raise ValueError("as_of_date is in the future.")
-SIM_MODE = dbutils.widgets.get("simulate_builds").strip().lower() or "auto"
+SIM_MODE = dbutils.widgets.get("simulate_builds").strip().lower() or "no"
 if SIM_MODE not in {"auto", "yes", "no"}:
     raise ValueError("simulate_builds must be auto, yes or no.")
 SIMULATE = SIM_MODE == "yes" or (SIM_MODE == "auto" and (RUN_DAY - AS_OF).days <= 1)
 FX = {"USD": 1.0, **{k.strip().upper(): float(v) for k, v in
                      (x.split(":") for x in dbutils.widgets.get("fx_to_usd").split(",") if x.strip())}}
 CONF_TYPES = [t.strip().upper() for t in dbutils.widgets.get("confirmation_types").split(",") if t.strip()]
-MAX_ROWS = int(dbutils.widgets.get("max_training_rows") or 1_500_000)
+MAX_ROWS = int(dbutils.widgets.get("max_training_rows") or 500_000)
 MAX_PO_LINES = 3_000_000                      # stop with a clear message instead of running out of memory
 DEAD_PO_DAYS = int(dbutils.widgets.get("dead_po_days") or 180)
 HIST_START = AS_OF - pd.DateOffset(years=LOOKBACK_YEARS)
@@ -136,6 +138,8 @@ TEST_END = pd.Timestamp("2025-03-31")       # test labels must be known by TODAY
 LABEL_MATURITY_DAYS = 45
 
 LATE_THRESHOLD_DAYS = 7      # "late" = arrives > 7 days after the current confirmed date
+VERY_LATE_DAYS = 30          # "very late": a second alarm, for when most lines slip a week or more
+WATCH_WINDOW = (15, 90)      # buyer watch list: due in 15 to 90 days, so there is still time to act
 KITTING_LEAD_DAYS = 7        # parts must be on hand this many days before the build starts
 PLANNING_BUFFER_DAYS = 28   # MRP asks suppliers to deliver this many days before the kit date
 BUILD_TO_SHIP_DAYS = 21      # build + test time before a tool ships (revenue recognised at ship)
@@ -172,11 +176,12 @@ NUMERIC_FEATURES = [
     "sup_mean_slip_90d", "sup_trend_90_vs_365", "sup_backlog_ratio", "sup_due_month_load",
     "network_backlog_ratio",
     "network_slip_90d",
+    "sup_overdue_share", "sup_pushed_share_30d", "part_most_overdue_days",
     "part_mean_slip_hist", "part_n_received",
     "complexity", "is_new_part", "single_source", "log_unit_cost", "qty",
     "due_near_lunar_new_year", "due_near_golden_week", "due_quarter_end", "due_month",
 ]
-CATEGORICAL_FEATURES = ["region", "commodity"]
+CATEGORICAL_FEATURES = ["region", "commodity", "po_type"]
 FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
 
 READABLE = {  # used to turn SHAP contributions into buyer-friendly reasons
@@ -201,12 +206,15 @@ READABLE = {  # used to turn SHAP contributions into buyer-friendly reasons
     "sup_due_month_load": "supplier workload in the due month vs normal",
     "network_backlog_ratio": "total open POs (all suppliers) vs past year",
     "network_slip_90d": "avg slip across all suppliers last 90d",
+    "sup_overdue_share": "share of this supplier's open lines that are overdue",
+    "sup_pushed_share_30d": "share of this supplier's open lines pushed out in the last 30 days",
+    "part_most_overdue_days": "days overdue of this part's oldest open line",
     "part_mean_slip_hist": "this part's historical slip (days)",
     "due_near_lunar_new_year": "due near Lunar New Year",
     "due_near_golden_week": "due near Golden Week",
     "complexity": "part complexity", "is_new_part": "new part number",
     "quoted_lead_days": "quoted lead time (days)", "region": "supplier region",
-    "commodity": "commodity", "due_quarter_end": "due at quarter end",
+    "commodity": "commodity", "po_type": "PO type", "due_quarter_end": "due at quarter end",
 }
 
 
@@ -219,6 +227,7 @@ def load_erp(prefix="erp"):
     po = po.merge(parts.drop(columns=["supplier_id", "commodity"]), on="part_id") \
            .merge(sups, on="supplier_id")
     po["log_unit_cost"] = np.log1p(po.unit_cost)
+    po["po_type"] = "NB"                 # SAP data has several PO types; the demo has one
     po["hist_slip"] = (po.received_date - po.original_promise).dt.days  # NaN while open
     return po, ch
 
@@ -266,6 +275,12 @@ def snapshot(po, ch, asof, backlog_history):
     s["sup_n_received_365d"] = s.supplier_id.map(h365["n"]).fillna(0)
     s["sup_mean_slip_90d"] = s.supplier_id.map(h90["mean"])
     s["sup_trend_90_vs_365"] = s.sup_mean_slip_90d - s.sup_mean_slip_365d
+
+    # Trouble right now, from the lines that are still open (received lines only show past trouble)
+    pushed = c.po_line_id[(c.change_date > asof - pd.Timedelta(days=30)) & (c.push_days > 0)]
+    s["sup_overdue_share"] = (s.days_to_confirmed_due < 0).groupby(s.supplier_id).transform("mean")
+    s["sup_pushed_share_30d"] = s.po_line_id.isin(pushed).groupby(s.supplier_id).transform("mean")
+    s["part_most_overdue_days"] = (-s.groupby("part_id").days_to_confirmed_due.transform("min")).clip(lower=0)
 
     # Backlog: open lines now vs the supplier's average over the previous 26 snapshots
     open_now = s.groupby("supplier_id").size()
@@ -347,11 +362,11 @@ def build_snapshots(po, ch, dates, keep_share=1.0, compact=False):
 PIPELINE['train_po_model'] = r'''"""Step 3 - Train and evaluate the PO delivery-risk models (use case 1).
 
 Models (LightGBM):
-  * classifier  -> P(part arrives > 7 days after the current confirmed date)
+  * two classifiers -> P(part arrives > 7 days, > 30 days after the current confirmed date)
   * quantile regressors at P10 / P50 / P90 -> a range of likely slip, which use case 2 needs
 
 Validation is strictly time-based: train on older snapshots whose labels were known at the
-cutoff, test on later snapshots. Results are compared to two baselines a planner already has.
+cutoff, test on later snapshots. Results are compared to what a planner can do without ML.
 """
 import lightgbm as lgb
 import numpy as np
@@ -359,7 +374,7 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score, brier_score_loss, mean_absolute_error
 
 from config import (TODAY, TEST_START, TEST_END, OUT_DIR, DATA_DIR, SEED,
-                    LABEL_MATURITY_DAYS, LATE_THRESHOLD_DAYS)
+                    LABEL_MATURITY_DAYS, LATE_THRESHOLD_DAYS, VERY_LATE_DAYS, WATCH_WINDOW)
 from features import load_erp, build_snapshots, FEATURES, READABLE
 
 QUANTILES = [0.1, 0.5, 0.9]
@@ -374,7 +389,10 @@ def set_threads(n):
 
 def fit_models(train, quantiles=QUANTILES, classifier=True):
     X, y = train[FEATURES], train.slip_vs_confirmed
-    models = {"late": lgb.LGBMClassifier(**PARAMS).fit(X, train.is_late.astype(int))} if classifier else {}
+    models = {}
+    if classifier:
+        for name, days in (("late", LATE_THRESHOLD_DAYS), ("very_late", VERY_LATE_DAYS)):
+            models[name] = lgb.LGBMClassifier(**PARAMS).fit(X, (y > days).astype(int))
     for q in quantiles:
         models[q] = lgb.LGBMRegressor(objective="quantile", alpha=q, **PARAMS).fit(X, y)
     return models
@@ -383,9 +401,12 @@ def fit_models(train, quantiles=QUANTILES, classifier=True):
 def predict(models, df, widen=0.0):
     """widen = conformal adjustment (days) added on both sides of the P10-P90 interval."""
     out = pd.DataFrame(index=df.index)
-    out["p_late"] = models["late"].predict_proba(df[FEATURES])[:, 1]
-    qs = np.column_stack([models[q].predict(df[FEATURES]) for q in QUANTILES])
-    qs.sort(axis=1)                         # guard against quantile crossing
+    X = df[FEATURES]
+    out["p_late"] = models["late"].predict_proba(X)[:, 1]
+    out["p_very_late"] = np.minimum(models["very_late"].predict_proba(X)[:, 1], out.p_late)
+    qs = np.column_stack([models[q].predict(X) if q in models else np.full(len(X), np.nan) for q in QUANTILES])
+    if all(q in models for q in QUANTILES):
+        qs.sort(axis=1)                     # guard against quantile crossing
     out["slip_p10"], out["slip_p50"], out["slip_p90"] = qs.T
     out["slip_p10"] -= widen
     out["slip_p90"] += widen
@@ -448,41 +469,108 @@ def test_window(last_date, k=0, weeks=13):
     return end - pd.Timedelta(weeks=weeks - 1), end
 
 
-def rolling_po_backtest(snaps, last_date, folds=4):
-    """Repeat the out-of-time test on several earlier quarters: is the result stable?"""
-    rows = []
+def rolling_po_backtest(snaps, changes, last_date, folds=4, latest=None):
+    """Repeat the out-of-time test on several earlier quarters: is the result stable?
+
+    Returns the model scores and the watch-list test (riskiest 5%), one row per quarter each.
+    `latest` = (train, test, models) of the newest quarter, if they exist already."""
+    rows, lists = [], []
     for k in range(folds):
         start, end = test_window(last_date, k)
-        train, test = time_split(snaps, start, end, last_date)
-        if len(test) < 500 or train.snapshot_date.nunique() < 26:
-            break
-        metrics = evaluate(train, test, fit_models(train), 0.0)[0]
+        if k == 0 and latest:
+            train, test, models = latest
+        else:
+            train, test = time_split(snaps, start, end, last_date)
+            if len(test) < 500 or train.snapshot_date.nunique() < 26:
+                break
+            models = fit_models(train, [0.5])
+        metrics = evaluate(train, test, models, 0.0)[0]
         conf, sup, ml = (metrics.iloc[i] for i in range(3))
-        rows.append({"test quarter": f"{start.date()} to {end.date()}", "test rows": len(test),
-                     "late rate": test.is_late.mean(), "MAE confirmed": conf["MAE days"],
+        quarter = f"{start.date()} to {end.date()}"
+        rows.append({"test quarter": quarter, "test rows": len(test), "late rate": test.is_late.mean(),
+                     "not received yet": (~(test.received_date <= last_date)).mean(), "MAE confirmed": conf["MAE days"],
                      "MAE supplier avg": sup["MAE days"], "MAE model": ml["MAE days"],
                      "AUC supplier avg": sup["AUC late"], "AUC model": ml["AUC late"],
                      "precision top10%": ml["precision top10%"]})
-    return pd.DataFrame(rows)
+        lists.append(evaluate_watch_list(train, test, models, changes, [0.05]).assign(**{"test quarter": quarter}))
+    return pd.DataFrame(rows), pd.concat(lists, ignore_index=True) if lists else pd.DataFrame()
 
 
 def top_reasons(model, df, k=3):
     """Per-row SHAP values from LightGBM -> the k features pushing risk up the most."""
     contrib = model.predict(df[FEATURES], pred_contrib=True)[:, :-1]
+    values = [df[f].tolist() for f in FEATURES]          # plain Python numbers, also for 32-bit columns
     reasons = []
-    for i in range(len(df)):
-        idx = np.argsort(-contrib[i])[:k]
+    for i, best in enumerate(np.argsort(-contrib, axis=1)[:, :k]):
         txt = []
-        for j in idx:
-            if contrib[i, j] <= 0:
-                continue
-            f = FEATURES[j]
-            v = df[f].iloc[i]
+        for j in best[contrib[i, best] > 0]:
+            v = values[j][i]
             if isinstance(v, float):
-                v = int(v) if v.is_integer() else round(v, 2)
-            txt.append(f"{READABLE.get(f, f)} = {v}")
+                v = "unknown" if np.isnan(v) else int(v) if v.is_integer() else round(v, 2)
+            txt.append(f"{READABLE.get(FEATURES[j], FEATURES[j])} = {v}")
         reasons.append("; ".join(txt))
     return reasons
+
+
+def own_plant(df):
+    """SAP stock transfers: the "supplier" is one of our own plants."""
+    return df.supplier_id.astype(str).str.startswith("PLANT-")
+
+
+def can_still_act(df):
+    """Lines worth a call today: due in WATCH_WINDOW, not shipped in full yet, from an outside supplier."""
+    return df.days_to_confirmed_due.between(*WATCH_WINDOW) & (df.shipped_stage < 2) & ~own_plant(df)
+
+
+def watch_list(df, score):
+    """The buyer's list, riskiest first. One row per supplier and part (its riskiest line): that is one phone call."""
+    rows = df[can_still_act(df)]
+    order = pd.DataFrame({"score": -score[rows.index], "due": rows.days_to_confirmed_due}).sort_values(["score", "due"], kind="stable")
+    return rows.loc[order.index].drop_duplicates(["supplier_id", "part_id"])
+
+
+def simple_rule(train, test, late):
+    """What an analyst can do without ML: how often lines of the same supplier, with the same shipping status and
+    time to the due date, were late before. Groups with little data lean towards the next larger group."""
+    def groups(df):
+        due = pd.cut(df.days_to_confirmed_due, [-np.inf, -1, 14, 30, 60, 90, np.inf], labels=False)
+        return pd.DataFrame({"supplier": df.supplier_id.astype(str), "shipped": df.shipped_stage, "due": due})
+    past, now, rate = groups(train), groups(test), late.mean()
+    for cols in (["supplier"], ["supplier", "shipped"], ["supplier", "shipped", "due"]):
+        seen = late.astype(float).groupby([past[c] for c in cols]).agg(["sum", "size"])
+        seen = now.merge(seen, left_on=cols, right_index=True, how="left")[["sum", "size"]].fillna(0)
+        rate = (seen["sum"] + 50 * rate) / (seen["size"] + 50)
+    return rate
+
+
+def days_of_warning(rows, changes):
+    """Days from the forecast until SAP shows the first sign of trouble: the date is moved to a later day, or it passes."""
+    moved = changes.loc[(changes.push_days > 0) & changes.po_line_id.isin(rows.po_line_id), ["po_line_id", "change_date"]]
+    moved = rows[["po_line_id", "snapshot_date"]].reset_index(names="row").merge(moved, on="po_line_id")
+    first_move = moved[moved.change_date > moved.snapshot_date].groupby("row").change_date.min().reindex(rows.index)
+    return (first_move.fillna(rows.confirmed_date_asof).clip(upper=rows.confirmed_date_asof) - rows.snapshot_date).dt.days
+
+
+def evaluate_watch_list(train, test, models, changes, shares=(0.01, 0.05, 0.10, 0.25)):
+    """If buyers had received the riskiest x% of the watch list every week of the test: how many of those lines
+    really came late? Compared with the same list made with the simple rule, and with all lines it could contain."""
+    p, very_late = predict(models, test), test.slip_vs_confirmed > VERY_LATE_DAYS
+    scores = {"model": p.p_late + p.p_very_late,
+              "simple rule": simple_rule(train, test, train.is_late)
+              + simple_rule(train, test, train.slip_vs_confirmed > VERY_LATE_DAYS)}
+    lists = {name: [watch_list(week, score) for _, week in test.groupby("snapshot_date")] for name, score in scores.items()}
+    everything = test.index[can_still_act(test)]
+    rows = []
+    for share in shares:
+        top = {name: [w.index[:max(1, round(share * len(w)))] for w in weeks if len(w)] for name, weeks in lists.items()}
+        top = {name: np.concatenate(weeks) if weeks else [] for name, weeks in top.items()} | {"all lines": everything}
+        hits = test.loc[top["model"]]
+        r = {"list": f"riskiest {share:.0%}", "rows checked": len(hits)}
+        for label, late in (("late", test.is_late), ("very late", very_late)):
+            r.update({f"{label}: {name}": late.loc[idx].mean() for name, idx in top.items()})
+        r["days of warning"] = days_of_warning(hits[hits.is_late == 1], changes).median()
+        rows.append(r)
+    return pd.DataFrame(rows)
 
 
 def precision_recall_at_top(y, score, frac=0.10):
@@ -540,7 +628,7 @@ def evaluate_by_timing(train, test, models, widen):
               "due in 31-90 days": due.between(31, 90), "due in > 90 days": due > 90}
     if (test.shipped_stage > 0).any():                                   # SAP data with shipping notices
         groups["not yet due, not shipped in full yet"] = (due >= 0) & (test.shipped_stage < 2)
-    transfer = test.supplier_id.astype(str).str.startswith("PLANT-")     # SAP stock transfers between own plants
+    transfer = own_plant(test)
     if transfer.any():
         groups["not yet due, outside suppliers only"] = (due >= 0) & ~transfer
     rows = []
@@ -578,6 +666,8 @@ def main():
     print(metrics.round(3).to_string(index=False))
     print(evaluate_by_timing(train, test, models, widen).round(3).to_string(index=False))
     print(f"    P10-P90 coverage: raw {raw_cov:.1%} -> conformal (+/-{widen:.1f}d) {coverage:.1%} (target 80%)")
+    watch_test = evaluate_watch_list(train, test, models, ch)
+    print(watch_test.round(3).to_string(index=False))
 
     # --- final model: all labeled history, labels as known today ---
     final_train = mature(snaps, TODAY)
@@ -589,17 +679,20 @@ def main():
     scored["predicted_arrival_p50"] = scored.confirmed_date_asof + pd.to_timedelta(
         scored.slip_p50.round(), unit="D")
     scored["top_reasons"] = top_reasons(final["late"], open_now)
+    watch = watch_list(scored, scored.p_late + scored.p_very_late)
     keep = ["po_line_id", "build_id", "part_id", "supplier_id", "region", "commodity", "qty",
-            "need_date", "confirmed_date_asof", "p_late", "slip_p10", "slip_p50", "slip_p90",
+            "need_date", "confirmed_date_asof", "p_late", "p_very_late", "slip_p10", "slip_p50", "slip_p90",
             "predicted_arrival_p50", "top_reasons"]
     scored[keep].to_csv(DATA_DIR / "scored_open_po_lines.csv", index=False)
-    print(f"    scored {len(scored):,} open PO lines as of {TODAY.date()}")
+    watch[keep].to_csv(DATA_DIR / "watch_list.csv", index=False)
+    print(f"    scored {len(scored):,} open PO lines as of {TODAY.date()}; {len(watch):,} supplier + part rows on the watch list")
 
     OUT_DIR.mkdir(exist_ok=True)
-    rolling = rolling_po_backtest(snaps, TODAY)
+    rolling, rolling_watch = rolling_po_backtest(snaps, ch, TODAY)
     print(rolling.round(3).to_string(index=False))
-    return dict(metrics=metrics, rolling=rolling, coverage=coverage, raw_coverage=raw_cov, widen=widen, calib=calib, importance=imp,
-                n_train=len(train), n_test=len(test), scored=scored[keep])
+    print(rolling_watch.round(3).to_string(index=False))
+    return dict(metrics=metrics, rolling=rolling, watch_test=watch_test, rolling_watch=rolling_watch, coverage=coverage, raw_coverage=raw_cov, widen=widen, calib=calib, importance=imp,
+                n_train=len(train), n_test=len(test), scored=scored[keep], watch=watch[keep])
 
 
 if __name__ == "__main__":
@@ -967,7 +1060,7 @@ def to_spark(pdf):
 
 
 def show(pdf):
-    display(to_spark(pdf))
+    display(to_spark(pdf.round(3)))
 
 
 KEY_WIDTH = {"ebeln": 10, "ebelp": 5, "etenr": 4, "etens": 4, "vbeln": 10, "aufnr": 12}
@@ -1024,7 +1117,7 @@ def plant_filter(df, col="werks"):
 hist_start = F.lit(HIST_START.date())
 
 # --- Purchasing documents ---------------------------------------------------------------
-ekko = (sap("EKKO", ["ebeln", "bstyp", "loekz", "lifnr", "reswk?", "ekorg", "aedat", "waers"],
+ekko = (sap("EKKO", ["ebeln", "bstyp", "loekz", "lifnr", "reswk?", "ekorg", "aedat", "waers", "bsart?", "ekgrp?"],
             dates=["aedat"])
         .filter((F.col("bstyp") == "F") & blank("loekz"))
         # stock transfer orders have no vendor: use the supplying plant instead
@@ -1032,7 +1125,7 @@ ekko = (sap("EKKO", ["ebeln", "bstyp", "loekz", "lifnr", "reswk?", "ekorg", "aed
         .drop("bstyp", "loekz", "reswk"))
 ekpo = plant_filter(
     sap("EKPO", ["ebeln", "ebelp", "loekz", "matnr", "werks", "matkl", "netpr", "peinh",
-                 "plifz?", "elikz", "retpo?", "umrez", "umren"],
+                 "plifz?", "elikz", "retpo?", "umrez", "umren", "pstyp?", "txz01?"],
         numbers=["netpr", "peinh", "plifz", "umrez", "umren"])
     .filter(blank("loekz") & ~blank("matnr") & blank("retpo")).drop("loekz", "retpo"))   # no returns
 eket = (sap("EKET", ["ebeln", "ebelp", "etenr", "eindt", "slfdt?", "menge", "wemng?"],
@@ -1116,7 +1209,7 @@ resb = (sap("RESB", ["aufnr", "matnr", "werks", "bdter?", "bdmng", "enmng", "xlo
 bought = po_items.select("matnr").distinct()
 parts_used = (bought.unionByName(resb.select("matnr")).distinct()) if SIMULATE else bought
 po_vendors = po_items.select("lifnr").distinct()
-lfa1 = sap("LFA1", ["lifnr", "land1"]).join(po_vendors, "lifnr", "left_semi")
+lfa1 = sap("LFA1", ["lifnr", "land1", "name1?"]).join(po_vendors, "lifnr", "left_semi")
 mara = sap("MARA", ["matnr", "matkl", "ersda"], dates=["ersda"]).join(parts_used, "matnr", "left_semi")
 marc = (plant_filter(sap("MARC", ["matnr", "werks", "plifz", "beskz"], numbers=["plifz"]))
         .join(parts_used, "matnr", "left_semi"))
@@ -1198,7 +1291,11 @@ valuation = load_if_simulating("tool prices", mbew)
 orders = load_if_simulating("production orders", orders_sp)
 reqs = load_if_simulating("requirements", resb)
 
-currency_of_plant = {}
+buyer_names, currency_of_plant = {}, {}
+try:   # EKKO-EKGRP -> name of the buyer group
+    buyer_names = dict(to_pd(sap("T024", ["ekgrp", "eknam"])).itertuples(index=False))
+except Exception as exc:
+    print(f"NOTE: T024 not readable ({type(exc).__name__}): buyer groups are shown without their name.")
 try:   # valuation area -> company code -> currency (MBEW prices are in this currency)
     currency_of_plant = dict(to_pd(sap("T001K", ["bwkey", "bukrs"]).join(sap("T001", ["bukrs", "waers"]), "bukrs")
                                    .select("bwkey", "waers")).itertuples(index=False))
@@ -1486,6 +1583,11 @@ lines["log_unit_cost"] = np.log1p(lines.unit_cost.clip(lower=0))
 lines["commodity"] = lines.matkl.fillna("NONE")
 top_groups = lines.commodity.value_counts().index[:60]
 lines.loc[~lines.commodity.isin(top_groups), "commodity"] = "OTHER"
+# PO document type + item category (subcontracting, consignment, ...). Both are fixed when the PO is created. The buyer
+# group is not used as a signal: SAP only keeps today's group, so a PO that was handed over would give the answer away.
+lines["po_type"] = lines.bsart.fillna("") + "/" + lines.pstyp.fillna("")
+lines.loc[~lines.po_type.isin(lines.po_type.value_counts().index[:30]), "po_type"] = "OTHER"
+lines["po_type"] = lines.po_type.astype("category")
 # No SAP field for complexity: proxy = price rank within the material group (0-1)
 lines["complexity"] = lines.groupby("commodity").unit_cost.rank(pct=True).fillna(0.5)
 created = lines.matnr.map(mat.drop_duplicates("matnr").set_index("matnr").ersda)
@@ -1522,7 +1624,7 @@ if len(on_time):
 
 PO_COLS = ["po_line_id", "build_id", "part_id", "supplier_id", "qty", "need_date", "created_date",
            "original_promise", "ack_date", "first_ship_date", "full_ship_date", "received_date", "quoted_lead_days", "unit_cost",
-           "log_unit_cost", "complexity", "is_new_part", "single_source", "region", "commodity",
+           "log_unit_cost", "complexity", "is_new_part", "single_source", "region", "commodity", "po_type",
            "hist_slip", "open_qty"]
 po_all = lines[PO_COLS].reset_index(drop=True)
 
@@ -1568,12 +1670,24 @@ models = tpm.fit_models(train)
 print(f"  done after {time.time() - started:.0f} s; now error calibration and earlier quarters", flush=True)
 widen, _ = tpm.heldout_errors(snaps, test_start, windows=1)
 metrics, coverage, calib, importance = tpm.evaluate(train, test, models, widen)
-print(f"P10-P90 coverage on test: {coverage:.1%} (target 80%)")
-show(metrics)
 timing = tpm.evaluate_by_timing(train, test, models, widen)
-print("Same test split by due date. Judge the model on 'not yet due': overdue lines are late for certain.")
+rolling, earlier = tpm.rolling_po_backtest(snaps, erp_changes, AS_OF, latest=(train, test, models))
+watch_test = tpm.evaluate_watch_list(train, test, models, erp_changes)
+watch_test.insert(0, "test quarter", f"{test_start.date()} to {test_end.date()}")
+watch_test = pd.concat([watch_test, earlier.iloc[1:]], ignore_index=True)       # row 0 = the quarter tested above
+print(f"  done after {time.time() - started:.0f} s", flush=True)
+
+print(f"""
+WATCH LIST TEST (the main result). If buyers had received the riskiest x% of this list every week, how many of those
+lines really came late? late = more than {config.LATE_THRESHOLD_DAYS} days after the date SAP showed that day, very late = more than {config.VERY_LATE_DAYS} days.
+The list only holds lines due in {config.WATCH_WINDOW[0]} to {config.WATCH_WINDOW[1]} days that are not shipped in full. "simple rule" = the past of the same supplier,
+without machine learning. days of warning = until the date was moved or passed in SAP (median of the lines that came
+late). Tested on a random {keep:.0%} of the PO lines.""")
+show(watch_test)
+print("Model test by due date. Judge the model on 'not yet due': overdue lines are late for certain.")
 show(timing)
-rolling = tpm.rolling_po_backtest(snaps, AS_OF)
+print(f"All lines, also overdue ones. P10-P90 coverage {coverage:.1%} (target 80%):")
+show(metrics)
 show(rolling)
 show(calib.reset_index().astype({"bucket": str}))
 show(importance.rename("share").reset_index().rename(columns={"index": "feature"}))
@@ -1583,28 +1697,66 @@ show(importance.rename("share").reset_index().rename(columns={"index": "feature"
 # Final model on all mature history, then score every line open on AS_OF
 print(f"training the final models ... ({time.time() - started:.0f} s so far)", flush=True)
 final = tpm.fit_models(tpm.mature(snaps, AS_OF))
-final_widen, resid = tpm.heldout_errors(snaps, AS_OF)          # errors are reused by the simulation
+final_widen, resid = tpm.heldout_errors(snaps, AS_OF, windows=4 if SIMULATE else 1)     # errors are reused by the simulation
 
 open_now = snaps[snaps.snapshot_date == AS_OF].copy()
 scored = pd.concat([open_now, tpm.predict(final, open_now, final_widen)], axis=1)
 scored["predicted_arrival_p50"] = scored.confirmed_date_asof + pd.to_timedelta(scored.slip_p50.round(), unit="D")
 scored["top_reasons"] = tpm.top_reasons(final["late"], open_now)
 SCORE_COLS = ["po_line_id", "part_id", "supplier_id", "region", "commodity", "qty", "open_qty", "need_date",
-              "confirmed_date_asof", "days_to_confirmed_due", "p_late", "slip_p10", "slip_p50",
+              "confirmed_date_asof", "days_to_confirmed_due", "shipped_stage", "p_late", "p_very_late", "slip_p10", "slip_p50",
               "slip_p90", "predicted_arrival_p50", "top_reasons"]
 scored = scored[SCORE_COLS].sort_values("p_late", ascending=False).reset_index(drop=True)
 for c in ["region", "commodity"]:
     scored[c] = scored[c].astype(str)
-print(f"scored {len(scored):,} open PO lines. Highest risk (mostly lines that are overdue already):")
-show(scored.head(25))
-early = scored[scored.days_to_confirmed_due > 0]
-print(f"Early warnings: {(early.p_late >= 0.5).sum():,} of the {len(early):,} lines that are not due yet have P(late) of 50% or more. Top 25:")
-show(early.head(25))
+print(f"scored {len(scored):,} open PO lines ({time.time() - started:.0f} s)")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 5. Clear-to-build simulation
+# MAGIC ## 5. Watch list for buyers
+# MAGIC
+# MAGIC The lines where a call can still help, riskiest first: due in 15 to 90 days (`WATCH_WINDOW` in `config.py`), not
+# MAGIC shipped in full, from an outside supplier. One row per supplier and part (its riskiest line), because that is one
+# MAGIC phone call; `open_lines` and `open_value_usd` add up all lines of that part in the same period. The watch list test
+# MAGIC above shows how often such lists were right in the past.
+
+# COMMAND ----------
+
+listed = tpm.watch_list(scored, scored.p_late + scored.p_very_late)
+position = np.arange(1, len(listed) + 1) / max(len(listed), 1)
+scored["watch_list_position"] = pd.Series(position, index=listed.index)          # 0.05 = in the riskiest 5%; empty = not listed
+detail = lines.set_index("po_line_id").loc[listed.po_line_id]
+candidates = scored[tpm.can_still_act(scored)]
+candidates = candidates.assign(value=candidates.open_qty * candidates.po_line_id.map(lines.set_index("po_line_id").unit_cost))
+same_part = candidates.groupby(["supplier_id", "part_id"]).value
+per_row = pd.MultiIndex.from_frame(listed[["supplier_id", "part_id"]])
+supplier_names = vendors.drop_duplicates("lifnr").set_index("lifnr").name1
+buyer = detail.ekgrp.fillna("")
+watch = pd.DataFrame({
+    "rank": np.arange(1, len(listed) + 1),
+    "tier": pd.cut(position, [0, .01, .05, .10, .25, 1], labels=[f"riskiest {x}" for x in ("1%", "5%", "10%", "25%")] + ["rest"]).astype(str),
+    "buyer_group": (buyer + " " + buyer.map(buyer_names).fillna("")).str.strip().to_numpy(),
+    "supplier": listed.supplier_id.to_numpy(), "supplier_name": listed.supplier_id.map(supplier_names).to_numpy(),
+    "po": detail.ebeln.to_numpy(), "item": detail.ebelp.to_numpy(), "schedule_line": detail.etenr.to_numpy(),
+    "part": detail.matnr.to_numpy(), "description": detail.txz01.to_numpy(),
+    "date_in_sap": listed.confirmed_date_asof.to_numpy(), "days_to_due": listed.days_to_confirmed_due.to_numpy().astype("int64"),
+    "chance_late": listed.p_late.to_numpy(), "chance_very_late": listed.p_very_late.to_numpy(),
+    "open_lines": same_part.size().reindex(per_row).to_numpy(), "open_value_usd": same_part.sum(min_count=1).reindex(per_row).to_numpy(),
+    "why": listed.top_reasons.to_numpy()})
+print(f"WATCH LIST: {len(candidates):,} open PO lines are due in {config.WATCH_WINDOW[0]} to {config.WATCH_WINDOW[1]} days and not shipped in full = {len(watch):,} rows (one per supplier and part). "
+      f"chance_late 0.80 = 80% chance to come more than {config.LATE_THRESHOLD_DAYS} days after date_in_sap, chance_very_late = more than "
+      f"{config.VERY_LATE_DAYS} days. First 1,000 rows:")
+show(watch.head(1000))
+print("Rows per buyer group, to choose who tries it first:")
+show(watch.assign(top5=watch["rank"] <= 0.05 * len(watch)).groupby("buyer_group").agg(
+    rows=("rank", "size"), in_riskiest_5pct=("top5", "sum"), open_value_usd=("open_value_usd", "sum"))
+    .sort_values("in_riskiest_5pct", ascending=False).reset_index().head(20))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 6. Clear-to-build simulation (use case 2, only if `simulate_builds` is `auto` or `yes`)
 # MAGIC
 # MAGIC * **Builds:** open production orders (AUFK type 10; not deleted, technically completed or delivered).
 # MAGIC   Kit date = basic start date (AFKO-GSTRP) minus the kitting lead time. Builds already past their kit
@@ -1781,7 +1933,7 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 6. Save results (Delta tables)
+# MAGIC ## 7. Save results (Delta tables)
 
 # COMMAND ----------
 
@@ -1789,6 +1941,8 @@ else:
 PLANTS = [PLANTS] if isinstance(PLANTS, str) else list(PLANTS)      # also accept PLANTS = "1000"
 run_meta = dict(as_of_date=str(AS_OF.date()), sap_schema=SRC, plants=",".join(PLANTS) or "all")
 outputs = {
+    "po_watch_list": watch,
+    "po_watch_list_test": watch_test,
     "po_risk_scores": scored,
     "build_risk": build_risk,
     "expedite_list": expedite,
@@ -1814,7 +1968,7 @@ else:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 7. Monitoring: were earlier predictions right?
+# MAGIC ## 8. Monitoring: were earlier predictions right?
 # MAGIC
 # MAGIC Every run is kept by `as_of_date`. Once the lines of an earlier run have been due for
 # MAGIC `LABEL_MATURITY_DAYS`, compare them with the goods receipts. Retrain or investigate when the model
@@ -1827,20 +1981,23 @@ if OUT:
     past = to_pd(spark.table(f"{OUT}.po_risk_scores")
                  .filter((F.col("as_of_date") < str(AS_OF.date())) & (F.col("plants") == run_meta["plants"])
                          & (F.col("confirmed_date_asof") <= F.lit(cutoff.date())))
-                 .select("as_of_date", "po_line_id", "confirmed_date_asof", "p_late", "slip_p10", "slip_p50", "slip_p90"))
+                 .select("as_of_date", "po_line_id", "confirmed_date_asof", "p_late", "slip_p10", "slip_p50", "slip_p90",
+                         "watch_list_position"))
     past = past.merge(erp[["po_line_id", "received_date"]], on="po_line_id")
     if past.empty:
         print("No earlier predictions are old enough to check yet.")
     else:
         slip = (past.received_date.fillna(AS_OF) - pd.to_datetime(past.confirmed_date_asof)).dt.days
         overdue = (pd.to_datetime(past.as_of_date) - pd.to_datetime(past.confirmed_date_asof)).dt.days.clip(lower=0)
+        late = (slip > config.LATE_THRESHOLD_DAYS).astype(float)
         monitoring = past.assign(
-            err_model=(slip - past.slip_p50).abs(), err_confirmed=(slip - overdue).abs(),
-            late=(slip > config.LATE_THRESHOLD_DAYS).astype(float),
+            err_model=(slip - past.slip_p50).abs(), err_confirmed=(slip - overdue).abs(), late=late,
+            late_listed=late.where(past.watch_list_position.notna()), late_top5=late.where(past.watch_list_position <= 0.05),
             covered=((slip >= past.slip_p10) & (slip <= past.slip_p90)).astype(float),
         ).groupby("as_of_date").agg(lines=("po_line_id", "size"), mae_model=("err_model", "mean"),
                                     mae_confirmed_date=("err_confirmed", "mean"), predicted_late=("p_late", "mean"),
-                                    actual_late=("late", "mean"), coverage=("covered", "mean")).reset_index()
+                                    actual_late=("late", "mean"), coverage=("covered", "mean"),
+                                    late_watch_list=("late_listed", "mean"), late_riskiest_5pct=("late_top5", "mean")).reset_index()
         show(monitoring)
         (to_spark(monitoring.assign(checked_on=str(AS_OF.date()), plants=run_meta["plants"])).write.format("delta")
          .mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{OUT}.po_model_monitoring"))
@@ -1848,7 +2005,7 @@ if OUT:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 8. Log the run and all four models to MLflow
+# MAGIC ## 9. Log the run and all models to MLflow
 
 # COMMAND ----------
 
@@ -1861,11 +2018,12 @@ try:
         mlflow.log_metrics({"test_mae_days": float(ml["MAE days"]), "test_auc_late": float(ml["AUC late"]),
                             "test_precision_top10": float(ml["precision top10%"]),
                             "test_p10_p90_coverage": float(coverage),
-                            "interval_widening_days": float(final_widen)})
+                            "interval_widening_days": float(final_widen),
+                            "test_watch_list_5pct_late": float(watch_test["late: model"][1])})
         if build_risk is not None:
             mlflow.log_metric("value_at_risk_musd", float(build_risk.value_at_risk_musd.sum()))
         for key, model in final.items():
-            mlflow.lightgbm.log_model(model, "late_risk_classifier" if key == "late" else f"slip_p{key * 100:.0f}")
+            mlflow.lightgbm.log_model(model, f"{key}_risk_classifier" if isinstance(key, str) else f"slip_p{key * 100:.0f}")
     print("MLflow run logged.")
 except Exception as exc:  # MLflow is optional
     print(f"MLflow logging skipped: {exc}")
