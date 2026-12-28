@@ -108,6 +108,15 @@ def full_name(schema):     # "schema" -> "catalog.schema" when a catalog is set
 
 
 SRC, OUT = full_name(SAP_SCHEMA), full_name(OUTPUT_SCHEMA)
+if OUT:      # find out now, not after half an hour, whether the results can be saved
+    if OUT.split(".")[-1].lower() == SRC.split(".")[-1].lower():
+        raise ValueError("output_schema must be a schema of your own, never the SAP schema.")
+    try:
+        spark.range(1).write.format("delta").mode("overwrite").saveAsTable(f"{OUT}.po_risk_write_test")
+        spark.sql(f"DROP TABLE {OUT}.po_risk_write_test")
+    except Exception as exc:
+        raise RuntimeError(f"Cannot save results in {OUT}: check that this schema exists and that you may create "
+                           "tables there, or leave output_schema blank to only show the results.") from exc
 
 # <pipeline-code>
 # Reuse the repo's pipeline code: this notebook is in dbx/, the code is in local/pipeline/
@@ -122,6 +131,8 @@ import features                     # noqa: E402
 import train_po_model as tpm        # noqa: E402
 import clear_to_build as ctb        # noqa: E402
 
+features.READABLE.update(commodity="material group {} (higher risk)", region="supplier country {} (higher risk)",
+                         complexity="price is higher than for {:.0%} of its material group")
 print(f"SAP source: {SRC} | as-of {AS_OF.date()} | history from {HIST_START.date()} | "
       f"plants: {PLANTS or 'all'} | output: {OUT or '(not written)'} | clear-to-build: {SIMULATE}")
 
@@ -158,10 +169,11 @@ def to_spark(pdf):
         else:
             pdf[c] = [None if pd.isna(v) else str(v) for v in pdf[c]]
             fields.append(T.StructField(c, T.StringType()))
-    sdf = spark.createDataFrame(pdf, schema=T.StructType(fields))
-    for c in date_cols:
-        sdf = sdf.withColumn(c, F.to_date(c))
-    return sdf
+    # An empty number must be NULL. Depending on the compute it arrives as NaN, which "is not null" and averages do not skip
+    return spark.createDataFrame(pdf, schema=T.StructType(fields)).select(*[
+        F.to_date(f.name).alias(f.name) if f.name in date_cols
+        else F.nanvl(f.name, F.lit(None).cast("double")).alias(f.name) if f.dataType == T.DoubleType()
+        else F.col(f.name) for f in fields])
 
 
 def show(pdf):
@@ -255,6 +267,18 @@ lines_sp = po_items.join(eket, ["ebeln", "ebelp"])
 
 conf_types_sp = (sap("EKES", ["ebeln", "ebelp", "ebtyp"]).join(po_items.select("ebeln", "ebelp"), ["ebeln", "ebelp"], "left_semi")
                  .groupBy("ebtyp").count())
+# Deleted PO lines are not loaded, so the tests below do not know them. How many are there?
+year_ago = AS_OF - pd.DateOffset(years=1)
+created_sp = (sap("EKKO", ["ebeln", "bstyp", "loekz", "aedat"], dates=["aedat"])
+              .filter((F.col("bstyp") == "F") & F.col("aedat").between(
+                  F.lit((year_ago - pd.DateOffset(years=1)).date()), F.lit(year_ago.date())))
+              .select("ebeln", blank("loekz").alias("po_ok"))
+              .join(plant_filter(sap("EKPO", ["ebeln", "loekz", "matnr", "werks", "retpo?"]))
+                    .filter(~blank("matnr") & blank("retpo")).select("ebeln", blank("loekz").alias("line_ok")), "ebeln"))
+n_created, n_deleted = created_sp.agg(F.count("*"), F.sum(F.when(F.col("po_ok") & F.col("line_ok"), 0).otherwise(1))).first()
+print(f"PO lines deleted or blocked after they were created: {(n_deleted or 0) / max(n_created, 1):.1%} of {n_created:,} "
+      "lines created 1 to 2 years ago. They are not in the tests.")
+
 # Supplier confirmations (AB = order acknowledgement, LA = shipping notification / inbound delivery)
 ekes_sp = (sap("EKES", ["ebeln", "ebelp", "etens", "ebtyp", "eindt", "menge", "erdat", "vbeln?", "loekz?"],
                dates=["eindt", "erdat"], numbers=["menge"])
@@ -786,8 +810,9 @@ print(f"""
 WATCH LIST TEST (the main result). If buyers had received the riskiest x% of this list every week, how many of those
 lines really came late? late = more than {config.LATE_THRESHOLD_DAYS} days after the date SAP showed that day, very late = more than {config.VERY_LATE_DAYS} days.
 The list only holds lines due in {config.WATCH_WINDOW[0]} to {config.WATCH_WINDOW[1]} days that are not shipped in full. "simple rule" = the past of the same supplier,
-without machine learning. days of warning = until the date was moved or passed in SAP (median of the lines that came
-late). Tested on a random {keep:.0%} of the PO lines.""")
+without machine learning. still not received = the part of these lines that has not arrived to this day (they count as
+late): if it is high, ask whether these POs are on hold. days of warning = until the date was moved or passed in SAP
+(median of the lines that came late). Tested on a random {keep:.0%} of the PO lines.""")
 show(watch_test)
 print("Model test by due date. Judge the model on 'not yet due': overdue lines are late for certain.")
 show(timing)
@@ -807,10 +832,13 @@ final_widen, resid = tpm.heldout_errors(snaps, AS_OF, windows=4 if SIMULATE else
 open_now = snaps[snaps.snapshot_date == AS_OF].copy()
 scored = pd.concat([open_now, tpm.predict(final, open_now, final_widen)], axis=1)
 scored["predicted_arrival_p50"] = scored.confirmed_date_asof + pd.to_timedelta(scored.slip_p50.round(), unit="D")
-scored["top_reasons"] = tpm.top_reasons(final["late"], open_now)
+listed = tpm.watch_list(scored, scored.p_late + scored.p_very_late)
+# 0.05 = in the riskiest 5% of the watch list; empty = not on the list
+scored["watch_list_position"] = pd.Series(np.arange(1, len(listed) + 1) / max(len(listed), 1), index=listed.index)
+scored["top_reasons"] = pd.Series(tpm.top_reasons(final["late"], listed), index=listed.index, dtype=object)     # slow: list only
 SCORE_COLS = ["po_line_id", "part_id", "supplier_id", "region", "commodity", "qty", "open_qty", "need_date",
               "confirmed_date_asof", "days_to_confirmed_due", "shipped_stage", "p_late", "p_very_late", "slip_p10", "slip_p50",
-              "slip_p90", "predicted_arrival_p50", "top_reasons"]
+              "slip_p90", "predicted_arrival_p50", "watch_list_position", "top_reasons"]
 scored = scored[SCORE_COLS].sort_values("p_late", ascending=False).reset_index(drop=True)
 for c in ["region", "commodity"]:
     scored[c] = scored[c].astype(str)
@@ -828,9 +856,8 @@ print(f"scored {len(scored):,} open PO lines ({time.time() - started:.0f} s)")
 
 # COMMAND ----------
 
-listed = tpm.watch_list(scored, scored.p_late + scored.p_very_late)
-position = np.arange(1, len(listed) + 1) / max(len(listed), 1)
-scored["watch_list_position"] = pd.Series(position, index=listed.index)          # 0.05 = in the riskiest 5%; empty = not listed
+listed = scored[scored.watch_list_position.notna()].sort_values("watch_list_position")
+moved_later = erp_changes[erp_changes.push_days > 0].groupby("po_line_id").size()
 detail = lines.set_index("po_line_id").loc[listed.po_line_id]
 candidates = scored[tpm.can_still_act(scored)]
 candidates = candidates.assign(value=candidates.open_qty * candidates.po_line_id.map(lines.set_index("po_line_id").unit_cost))
@@ -840,11 +867,13 @@ supplier_names = vendors.drop_duplicates("lifnr").set_index("lifnr").name1
 buyer = detail.ekgrp.fillna("")
 watch = pd.DataFrame({
     "rank": np.arange(1, len(listed) + 1),
-    "tier": pd.cut(position, [0, .01, .05, .10, .25, 1], labels=[f"riskiest {x}" for x in ("1%", "5%", "10%", "25%")] + ["rest"]).astype(str),
+    "tier": pd.cut(listed.watch_list_position.to_numpy(), [0, .01, .05, .10, .25, 1], labels=[f"riskiest {x}" for x in ("1%", "5%", "10%", "25%")] + ["rest"]).astype(str),
     "buyer_group": (buyer + " " + buyer.map(buyer_names).fillna("")).str.strip().to_numpy(),
     "supplier": listed.supplier_id.to_numpy(), "supplier_name": listed.supplier_id.map(supplier_names).to_numpy(),
     "po": detail.ebeln.to_numpy(), "item": detail.ebelp.to_numpy(), "schedule_line": detail.etenr.to_numpy(),
     "part": detail.matnr.to_numpy(), "description": detail.txz01.to_numpy(),
+    "first_date": listed.po_line_id.map(erp.set_index("po_line_id").original_promise).to_numpy(),
+    "times_moved_later": moved_later.reindex(listed.po_line_id).fillna(0).to_numpy().astype("int64"),
     "date_in_sap": listed.confirmed_date_asof.to_numpy(), "days_to_due": listed.days_to_confirmed_due.to_numpy().astype("int64"),
     "chance_late": listed.p_late.to_numpy(), "chance_very_late": listed.p_very_late.to_numpy(),
     "open_lines": same_part.size().reindex(per_row).to_numpy(), "open_value_usd": same_part.sum(min_count=1).reindex(per_row).to_numpy(),
@@ -1076,34 +1105,48 @@ else:
 # MAGIC %md
 # MAGIC ## 8. Monitoring: were earlier predictions right?
 # MAGIC
-# MAGIC Every run is kept by `as_of_date`. Once the lines of an earlier run have been due for
-# MAGIC `LABEL_MATURITY_DAYS`, compare them with the goods receipts. Retrain or investigate when the model
-# MAGIC error approaches the error of simply trusting the confirmed date, or coverage drifts from 80%.
+# MAGIC Every run is kept by `as_of_date`. Whether a line is late is certain 8 days after its date. With weekly runs, the
+# MAGIC first lines can be checked after 2 weeks, the first rows of the watch list (due in 15 days or more) after 4 weeks and
+# MAGIC its very late rows after 7 weeks. The size of the error needs `LABEL_MATURITY_DAYS`. Lines that were already overdue on
+# MAGIC the day of the run are left out. Retrain or investigate when the riskiest 5% are no longer clearly worse than the
+# MAGIC whole list, when the model error approaches the error of simply trusting the date in SAP, or when coverage drifts
+# MAGIC from 80%.
 
 # COMMAND ----------
 
 if OUT:
-    cutoff = AS_OF - pd.Timedelta(days=config.LABEL_MATURITY_DAYS)
+    certain = AS_OF - pd.Timedelta(days=config.LATE_THRESHOLD_DAYS)
     past = to_pd(spark.table(f"{OUT}.po_risk_scores")
                  .filter((F.col("as_of_date") < str(AS_OF.date())) & (F.col("plants") == run_meta["plants"])
-                         & (F.col("confirmed_date_asof") <= F.lit(cutoff.date())))
+                         & (F.col("confirmed_date_asof") < F.lit(certain.date()))
+                         & (F.col("confirmed_date_asof") >= F.col("as_of_date").cast("date")))
                  .select("as_of_date", "po_line_id", "confirmed_date_asof", "p_late", "slip_p10", "slip_p50", "slip_p90",
                          "watch_list_position"))
+    # Lines of an earlier watch list that were deleted or closed without a delivery since then: no result, only counted
+    cancelled = past[past.watch_list_position.notna() & ~past.po_line_id.isin(erp.po_line_id)].groupby("as_of_date").size()
     past = past.merge(erp[["po_line_id", "received_date"]], on="po_line_id")
     if past.empty:
-        print("No earlier predictions are old enough to check yet.")
+        print("No earlier predictions to check yet. With weekly runs, the first lines can be checked after 2 weeks and the "
+              "first rows of the watch list after 4 weeks.")
     else:
-        slip = (past.received_date.fillna(AS_OF) - pd.to_datetime(past.confirmed_date_asof)).dt.days
-        overdue = (pd.to_datetime(past.as_of_date) - pd.to_datetime(past.confirmed_date_asof)).dt.days.clip(lower=0)
+        date_shown = pd.to_datetime(past.confirmed_date_asof)
+        slip, age = (past.received_date.fillna(AS_OF) - date_shown).dt.days, (AS_OF - date_shown).dt.days
         late = (slip > config.LATE_THRESHOLD_DAYS).astype(float)
+        very_late = (slip > config.VERY_LATE_DAYS).astype(float).where(age > config.VERY_LATE_DAYS)
+        on_list, top5, old = past.watch_list_position.notna(), past.watch_list_position <= 0.05, age >= config.LABEL_MATURITY_DAYS
         monitoring = past.assign(
-            err_model=(slip - past.slip_p50).abs(), err_confirmed=(slip - overdue).abs(), late=late,
-            late_listed=late.where(past.watch_list_position.notna()), late_top5=late.where(past.watch_list_position <= 0.05),
-            covered=((slip >= past.slip_p10) & (slip <= past.slip_p90)).astype(float),
-        ).groupby("as_of_date").agg(lines=("po_line_id", "size"), mae_model=("err_model", "mean"),
-                                    mae_confirmed_date=("err_confirmed", "mean"), predicted_late=("p_late", "mean"),
-                                    actual_late=("late", "mean"), coverage=("covered", "mean"),
-                                    late_watch_list=("late_listed", "mean"), late_riskiest_5pct=("late_top5", "mean")).reset_index()
+            late=late, on_list=on_list, late_list=late.where(on_list), top5=top5, late_top5=late.where(top5),
+            very_late_top5=very_late.where(top5), err_model=(slip - past.slip_p50).abs().where(old),
+            err_sap=slip.abs().where(old),
+            covered=((slip >= past.slip_p10) & (slip <= past.slip_p90)).astype(float).where(old),
+        ).groupby("as_of_date").agg(
+            lines=("po_line_id", "size"), predicted_late=("p_late", "mean"), actual_late=("late", "mean"),
+            watch_list_rows=("on_list", "sum"), late_watch_list=("late_list", "mean"),
+            riskiest_5pct_rows=("top5", "sum"), late_riskiest_5pct=("late_top5", "mean"),
+            very_late_riskiest_5pct=("very_late_top5", "mean"), mae_model=("err_model", "mean"),
+            mae_confirmed_date=("err_sap", "mean"), coverage=("covered", "mean")).reset_index()
+        monitoring.insert(6, "cancelled_watch_list", monitoring.as_of_date.map(cancelled).fillna(0).astype("int64"))
+        print("Earlier runs, only lines whose outcome is certain by now (empty = too early to say):")
         show(monitoring)
         (to_spark(monitoring.assign(checked_on=str(AS_OF.date()), plants=run_meta["plants"])).write.format("delta")
          .mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{OUT}.po_model_monitoring"))

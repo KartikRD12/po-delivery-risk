@@ -14,6 +14,8 @@ LUNAR_NEW_YEAR = pd.to_datetime([
     "2015-02-19", "2016-02-08", "2017-01-28", "2018-02-16", "2019-02-05", "2020-01-25",
     "2021-02-12", "2022-02-01", "2023-01-22", "2024-02-10", "2025-01-29", "2026-02-17",
     "2027-02-06", "2028-01-26", "2029-02-13", "2030-02-03"])
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+          "December"]
 
 DATE_COLS = ["need_date", "created_date", "original_promise", "ack_date", "received_date"]
 
@@ -33,38 +35,69 @@ NUMERIC_FEATURES = [
 CATEGORICAL_FEATURES = ["region", "commodity", "po_type"]
 FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
 
-READABLE = {  # used to turn SHAP contributions into buyer-friendly reasons
-    "days_to_confirmed_due": "days until confirmed due date",
-    "days_since_created": "days since PO created",
-    "pct_lead_time_elapsed": "share of lead time elapsed",
-    "is_acked": "supplier acknowledged PO",
-    "days_open_unacked": "days without supplier acknowledgement",
-    "days_to_ack": "days supplier took to acknowledge",
-    "shipped_stage": "shipped so far (0 nothing, 1 part, 2 all)",
-    "n_date_changes": "number of date push-outs",
-    "total_push_days": "days already pushed out",
-    "last_push_days": "size of last push-out (days)",
-    "days_since_last_change": "days since last date change",
-    "sup_mean_slip_365d": "supplier avg slip last 12m (days)",
-    "sup_late_rate_365d": "supplier late rate last 12m",
-    "sup_p90_slip_365d": "supplier worst-case (P90) slip last 12m",
-    "sup_mean_slip_90d": "supplier avg slip last 90d (days)",
-    "sup_n_received_365d": "supplier deliveries in last 12m",
-    "sup_trend_90_vs_365": "supplier getting worse (90d vs 12m)",
-    "sup_backlog_ratio": "supplier open backlog vs normal",
-    "sup_due_month_load": "supplier workload in the due month vs normal",
-    "network_backlog_ratio": "total open POs (all suppliers) vs past year",
-    "network_slip_90d": "avg slip across all suppliers last 90d",
-    "sup_overdue_share": "share of this supplier's open lines that are overdue",
-    "sup_pushed_share_30d": "share of this supplier's open lines pushed out in the last 30 days",
-    "part_most_overdue_days": "days overdue of this part's oldest open line",
-    "part_mean_slip_hist": "this part's historical slip (days)",
-    "due_near_lunar_new_year": "due near Lunar New Year",
-    "due_near_golden_week": "due near Golden Week",
-    "complexity": "part complexity", "is_new_part": "new part number",
-    "quoted_lead_days": "quoted lead time (days)", "region": "supplier region",
-    "commodity": "commodity", "po_type": "PO type", "due_quarter_end": "due at quarter end",
+NO_DELIVERY = "no delivery from this supplier in the last {} months"
+# The "why" column in the words of a buyer. "a|b": b is shown if the value is missing; "a|b|c": c if it is 0.
+# A list holds one text per value (0, 1, 2 ...). "-" or no text for a missing value: says nothing to a buyer, not shown.
+READABLE = {
+    "days_to_confirmed_due": "due in {:.0f} days",
+    "days_since_created": "PO is {:.0f} days old",
+    "pct_lead_time_elapsed": "{:.0%} of the lead time has passed",
+    "quoted_lead_days": "planned lead time is {:.0f} days|planned lead time is unknown",
+    "is_acked": ["no supplier confirmation recorded", "-"],
+    "days_to_ack": "supplier took {:.0f} days to confirm the PO|no supplier confirmation recorded",
+    "days_open_unacked": "no supplier confirmation recorded for {:.0f} days||-",
+    "shipped_stage": ["nothing shipped yet", "only a part is shipped", "all shipped"],
+    "n_date_changes": "date was changed {:.0f}x so far||still the original date",
+    "total_push_days": "date was moved by {:+.0f} days in total||still the original date",
+    "last_push_days": "last date change was {:+.0f} days|still the original date",
+    "days_since_last_change": "last date change was {:.0f} days ago|still the original date",
+    "sup_mean_slip_365d": "supplier is {:.0f} days late on average (12 months)|" + NO_DELIVERY.format(12),
+    "sup_late_rate_365d": "supplier was late in {:.0%} of its deliveries (12 months)|" + NO_DELIVERY.format(12),
+    "sup_p90_slip_365d": "1 of 10 deliveries of this supplier comes {:.0f} or more days late|" + NO_DELIVERY.format(12),
+    "sup_n_received_365d": "supplier made {:.0f} deliveries in the last 12 months||" + NO_DELIVERY.format(12),
+    "sup_mean_slip_90d": "supplier is {:.0f} days late on average (3 months)|" + NO_DELIVERY.format(3),
+    "sup_trend_90_vs_365": "average delay of this supplier changed by {:+.0f} days lately|" + NO_DELIVERY.format(3),
+    "sup_backlog_ratio": "supplier has {:.1f}x its usual number of open lines",
+    "sup_due_month_load": "supplier has {:.1f}x its usual workload in the due month|supplier is new, no usual workload yet",
+    "network_backlog_ratio": "all suppliers together have {:.1f}x the usual number of open lines",
+    "network_slip_90d": "all suppliers together are {:.0f} days late on average (3 months)",
+    "sup_overdue_share": "{:.0%} of this supplier's open lines are overdue",
+    "sup_pushed_share_30d": "{:.0%} of this supplier's open lines were moved to a later date in the last 30 days",
+    "part_most_overdue_days": "another PO of this part is {:.0f} days overdue||-",
+    "part_mean_slip_hist": "this part came {:.0f} days late on average so far|this part was never received before",
+    "part_n_received": "this part was received {:.0f}x so far||this part was never received before",
+    "complexity": "part complexity is {:.0%}",
+    "is_new_part": ["-", "new part number"],
+    "single_source": ["-", "only one supplier for this part"],
+    "log_unit_cost": "unit price is about ${:,.0f}|unit price is unknown",
+    "qty": "quantity is {:,.0f}",
+    "due_near_lunar_new_year": ["-", "due near Lunar New Year"],
+    "due_near_golden_week": ["-", "due near Golden Week"],
+    "due_quarter_end": ["-", "due at quarter end"],
+    "due_month": ["-"] + [f"due in {month}" for month in MONTHS],
+    "region": "supplier region {} (higher risk)", "commodity": "commodity {} (higher risk)",
+    "po_type": "PO type {} (higher risk)",
 }
+
+
+def reason_text(name, value):
+    """One model input as a buyer would say it, such as "supplier was late in 87% of its deliveries (12 months)".
+    Empty if it says nothing to a buyer, such as "not due at quarter end"."""
+    text = READABLE[name]
+    if isinstance(value, str):
+        return text.format(value)
+    if isinstance(text, list):
+        return text[int(value)].strip("-")
+    text, missing, zero = (text.split("|") + ["", ""])[:3]
+    if np.isnan(value):
+        return missing
+    if value == 0 and zero:
+        return zero.strip("-")
+    if name == "log_unit_cost":
+        value = np.expm1(value)
+    if value < 0 and "days late on average" in text:
+        text, value = text.replace("days late", "days early"), -value
+    return text.format(value)
 
 
 def load_erp(prefix="erp"):

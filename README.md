@@ -61,7 +61,7 @@ Without a Git folder: paste all of `dbx/sap_ecc_databricks_standalone.py` into o
 |---|---|
 | `sap_schema`, `sap_client` | where the SAP copy is (`prd.rd_ecc`), and the client if there is more than one |
 | `plants` | plants to read; start with one |
-| `output_schema` | your own schema for the results; blank = only show them |
+| `output_schema` | your own schema for the results, needed for weekly runs; blank = only show them. The notebook checks at the start that it can write there |
 | `fx_to_usd` | rates such as `EUR:1.08,SGD:0.74`; amounts without a rate are left out |
 | `simulate_builds` | use case 2 (clear-to-build): `no` (default), `auto` (only if the as-of date is today) or `yes` |
 | `max_training_rows` | 500,000 is enough for one plant; lower it if the notebook runs out of memory |
@@ -74,14 +74,14 @@ EORD, AUFK, AFKO, AFPO and RESB. If available, it also reads T024 (names of the 
 
 | Table | Content |
 |---|---|
-| `po_watch_list` | **for buyers:** lines due in 15 to 90 days and not shipped in full, riskiest first, one row per supplier and part |
-| `po_watch_list_test` | how often such a list was right in the last 4 quarters, compared with a simple rule without ML |
+| `po_watch_list` | **for buyers:** lines due in 15 to 90 days and not shipped in full, riskiest first, one row per supplier and part, with the reasons in plain words and how often the date was moved |
+| `po_watch_list_test` | how often such a list was right in the last 4 quarters, compared with a simple rule without ML, and how many of its lines have still not arrived |
 | `po_on_time` | how late deliveries really are, every PO line counted once |
-| `po_risk_scores` | every open PO line: chance of > 7 and > 30 days late, delay range, reasons |
+| `po_risk_scores` | every open PO line: chance of > 7 and > 30 days late, delay range (reasons only for the watch list) |
 | `build_risk`, `expedite_list` | use case 2: clear-to-build result per order, blocking parts, value **at cost** |
 | `po_model_metrics`, `po_model_backtest` | test scores, latest quarter and earlier quarters |
 | `po_model_by_timing` | the same test split by due date: judge the model on "not yet due" |
-| `po_model_monitoring` | earlier predictions compared with the goods receipts that followed |
+| `po_model_monitoring` | earlier runs compared with what really happened. With weekly runs, the first lines appear after 2 weeks, the first rows of the watch list after 4 weeks |
 
 All models are logged to MLflow. Things to know before trusting the numbers:
 
@@ -96,6 +96,11 @@ All models are logged to MLflow. Things to know before trusting the numbers:
   or requested date. More shipping notices than ordered: the newest ones count.
 - **Placeholder dates** (a PO "due" in 2030) cannot distort the supplier averages: one delivery counts as at most 90 days
   early or 365 days late there. Builds that wait for such an open PO look blocked; the notebook prints how many there are.
+- **Deleted PO lines are not in the tests**, because nobody knows when they would have come. The notebook prints how many
+  there are. If there are many, some rows of a watch list will be cancelled later instead of coming late;
+  `po_model_monitoring` counts them in `cancelled_watch_list`.
+- **"Still not received" in the watch-list test** can mean POs on hold, whose date is moved again and again. If the number is
+  high, ask the buyers whether such POs belong on the list.
 - **Do not read a late rate from the model tables.** They count a line once per week it is open, so late lines count
   many times. `po_on_time` counts each line once; compare it with your own on-time report.
 - **Planning assumptions** in `config.py` need a check by your planners: late = more than 7 days, parts needed 7 days
@@ -183,7 +188,7 @@ This gives 119 weekly snapshots and about 370k rows.
 - **Conformal calibration:** widen the P10-P90 band using errors on the most recent held-out quarter, from a
   model that never saw those outcomes. It covers 78.6% of the test lines (target 80%).
 - **SHAP explanations:** each line gets its top 3 reasons in plain words, for example
-  "supplier late rate last 12m = 0.96; days without supplier acknowledgement = 26".
+  "supplier was late in 96% of its deliveries (12 months); no supplier confirmation recorded for 26 days".
 
 **Results on the out-of-time test (54k rows):**
 

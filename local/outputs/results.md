@@ -88,16 +88,16 @@ so buyers probably know about them. The model's value is estimating *how much la
 
 | po_line_id | supplier_id | commodity | confirmed_date_asof | p_late | slip_range | top_reasons |
 |---|---|---|---|---|---|---|
-| L039742 | S003 | Quartz | 2025-06-23 | 100% | +18 / +22 / +34 | days until confirmed due date = -14; number of date push-outs = 4; share of this supplier's open lines pushed out in the last 30 days = 0.42 |
-| L040390 | S001 | Ceramics | 2025-06-26 | 100% | +12 / +15 / +24 | days until confirmed due date = -11; number of date push-outs = 4; days already pushed out = 16 |
-| L040798 | S025 | Robotics | 2025-06-26 | 100% | +11 / +15 / +28 | days until confirmed due date = -11; supplier late rate last 12m = 0.96; share of this supplier's open lines pushed out in the last 30 days = 0.3 |
-| L039319 | S003 | Quartz | 2025-06-15 | 100% | +18 / +22 / +32 | days until confirmed due date = -22; share of this supplier's open lines pushed out in the last 30 days = 0.42; number of date push-outs = 3 |
-| L039507 | S003 | Quartz | 2025-06-15 | 100% | +18 / +23 / +34 | days until confirmed due date = -22; share of this supplier's open lines pushed out in the last 30 days = 0.42; number of date push-outs = 3 |
-| L040105 | S003 | Quartz | 2025-06-23 | 100% | +18 / +22 / +32 | days until confirmed due date = -14; share of this supplier's open lines pushed out in the last 30 days = 0.42; number of date push-outs = 3 |
-| L040071 | S003 | Quartz | 2025-06-24 | 100% | +12 / +16 / +27 | days until confirmed due date = -13; share of this supplier's open lines pushed out in the last 30 days = 0.42; number of date push-outs = 3 |
-| L039930 | S003 | Quartz | 2025-06-30 | 100% | +9 / +12 / +23 | days until confirmed due date = -7; number of date push-outs = 4; share of this supplier's open lines pushed out in the last 30 days = 0.42 |
-| L040246 | S003 | Quartz | 2025-06-28 | 100% | +12 / +17 / +33 | days until confirmed due date = -9; share of this supplier's open lines pushed out in the last 30 days = 0.42; number of date push-outs = 3 |
-| L040155 | S001 | Ceramics | 2025-06-30 | 100% | +9 / +12 / +18 | days until confirmed due date = -7; number of date push-outs = 3; days overdue of this part's oldest open line = 16 |
+| L039742 | S003 | Quartz | 2025-06-23 | 100% | +18 / +22 / +34 | date was changed 4x so far; 42% of this supplier's open lines were moved to a later date in the last 30 days; date was moved by +18 days in total |
+| L040390 | S001 | Ceramics | 2025-06-26 | 100% | +12 / +15 / +24 | date was changed 4x so far; date was moved by +16 days in total; another PO of this part is 16 days overdue |
+| L040798 | S025 | Robotics | 2025-06-26 | 100% | +11 / +15 / +28 | supplier was late in 96% of its deliveries (12 months); 30% of this supplier's open lines were moved to a later date in the last 30 days; new part number |
+| L039319 | S003 | Quartz | 2025-06-15 | 100% | +18 / +22 / +32 | 42% of this supplier's open lines were moved to a later date in the last 30 days; date was changed 3x so far; date was moved by +20 days in total |
+| L039507 | S003 | Quartz | 2025-06-15 | 100% | +18 / +23 / +34 | 42% of this supplier's open lines were moved to a later date in the last 30 days; date was changed 3x so far; another PO of this part is 27 days overdue |
+| L040105 | S003 | Quartz | 2025-06-23 | 100% | +18 / +22 / +32 | 42% of this supplier's open lines were moved to a later date in the last 30 days; date was changed 3x so far; another PO of this part is 25 days overdue |
+| L040071 | S003 | Quartz | 2025-06-24 | 100% | +12 / +16 / +27 | 42% of this supplier's open lines were moved to a later date in the last 30 days; date was changed 3x so far; date was moved by +22 days in total |
+| L039930 | S003 | Quartz | 2025-06-30 | 100% | +9 / +12 / +23 | date was changed 4x so far; 42% of this supplier's open lines were moved to a later date in the last 30 days; another PO of this part is 27 days overdue |
+| L040246 | S003 | Quartz | 2025-06-28 | 100% | +12 / +17 / +33 | 42% of this supplier's open lines were moved to a later date in the last 30 days; date was changed 3x so far; another PO of this part is 25 days overdue |
+| L040155 | S001 | Ceramics | 2025-06-30 | 100% | +9 / +12 / +18 | date was changed 3x so far; another PO of this part is 16 days overdue; date was moved by +19 days in total |
 
 ### Watch list for buyers: top 10 of 168 rows
 
@@ -106,16 +106,16 @@ These lines still look fine: the date is at least 15 days away. They are the one
 
 | po_line_id | supplier_id | part_id | confirmed_date_asof | p_late | p_very_late | slip_range | top_reasons |
 |---|---|---|---|---|---|---|---|
-| L045169 | S025 | P0042 | 2025-09-24 | 99% | 2% | +13 / +20 / +27 | supplier late rate last 12m = 0.96; new part number = 1; this part's historical slip (days) = 18.77 |
-| L042778 | S002 | P0118 | 2025-08-07 | 100% | 1% | +13 / +24 / +27 | supplier workload in the due month vs normal = 2.36; supplier late rate last 12m = 0.96; share of this supplier's open lines pushed out in the last 30 days = 0.4 |
-| L041936 | S026 | P0087 | 2025-07-22 | 99% | 1% | +10 / +21 / +25 | supplier late rate last 12m = 0.95; share of this supplier's open lines pushed out in the last 30 days = 0.52; supplier workload in the due month vs normal = 2.04 |
-| L042555 | S026 | P0095 | 2025-07-29 | 99% | 1% | +10 / +22 / +28 | supplier late rate last 12m = 0.95; share of this supplier's open lines pushed out in the last 30 days = 0.52; supplier workload in the due month vs normal = 2.04 |
-| L042729 | S010 | P0116 | 2025-08-05 | 98% | 1% | +10 / +17 / +23 | new part number = 1; this part's historical slip (days) = 16.17; share of this supplier's open lines pushed out in the last 30 days = 0.33 |
-| L044005 | S025 | P0088 | 2025-09-03 | 98% | 0% | +11 / +16 / +20 | supplier late rate last 12m = 0.96; this part's historical slip (days) = 13.9; share of this supplier's open lines pushed out in the last 30 days = 0.3 |
-| L044390 | S025 | P0097 | 2025-09-11 | 98% | 0% | +11 / +16 / +21 | supplier late rate last 12m = 0.96; this part's historical slip (days) = 14.19; share of this supplier's open lines pushed out in the last 30 days = 0.3 |
-| L043786 | S012 | P0139 | 2025-08-26 | 97% | 1% | +8 / +16 / +23 | new part number = 1; share of this supplier's open lines pushed out in the last 30 days = 0.37; this part's historical slip (days) = 11.64 |
-| L044153 | S048 | P0060 | 2025-09-04 | 95% | 2% | +10 / +16 / +25 | supplier late rate last 12m = 0.83; new part number = 1; this part's historical slip (days) = 13.47 |
-| L043525 | S025 | P0113 | 2025-08-21 | 96% | 0% | +9 / +14 / +17 | supplier late rate last 12m = 0.96; share of this supplier's open lines pushed out in the last 30 days = 0.3; this part's historical slip (days) = 14.66 |
+| L045169 | S025 | P0042 | 2025-09-24 | 99% | 2% | +13 / +20 / +27 | supplier was late in 96% of its deliveries (12 months); new part number; this part came 19 days late on average so far |
+| L042778 | S002 | P0118 | 2025-08-07 | 100% | 1% | +13 / +24 / +27 | supplier has 2.4x its usual workload in the due month; supplier was late in 96% of its deliveries (12 months); 40% of this supplier's open lines were moved to a later date in the last 30 days |
+| L041936 | S026 | P0087 | 2025-07-22 | 99% | 1% | +10 / +21 / +25 | supplier was late in 95% of its deliveries (12 months); 52% of this supplier's open lines were moved to a later date in the last 30 days; supplier has 2.0x its usual workload in the due month |
+| L042555 | S026 | P0095 | 2025-07-29 | 99% | 1% | +10 / +22 / +28 | supplier was late in 95% of its deliveries (12 months); 52% of this supplier's open lines were moved to a later date in the last 30 days; supplier has 2.0x its usual workload in the due month |
+| L042729 | S010 | P0116 | 2025-08-05 | 98% | 1% | +10 / +17 / +23 | new part number; this part came 16 days late on average so far; 33% of this supplier's open lines were moved to a later date in the last 30 days |
+| L044005 | S025 | P0088 | 2025-09-03 | 98% | 0% | +11 / +16 / +20 | supplier was late in 96% of its deliveries (12 months); this part came 14 days late on average so far; 30% of this supplier's open lines were moved to a later date in the last 30 days |
+| L044390 | S025 | P0097 | 2025-09-11 | 98% | 0% | +11 / +16 / +21 | supplier was late in 96% of its deliveries (12 months); this part came 14 days late on average so far; 30% of this supplier's open lines were moved to a later date in the last 30 days |
+| L043786 | S012 | P0139 | 2025-08-26 | 97% | 1% | +8 / +16 / +23 | new part number; 37% of this supplier's open lines were moved to a later date in the last 30 days; this part came 12 days late on average so far |
+| L044153 | S048 | P0060 | 2025-09-04 | 95% | 2% | +10 / +16 / +25 | supplier was late in 83% of its deliveries (12 months); new part number; this part came 13 days late on average so far |
+| L043525 | S025 | P0113 | 2025-08-21 | 96% | 0% | +9 / +14 / +17 | supplier was late in 96% of its deliveries (12 months); 30% of this supplier's open lines were moved to a later date in the last 30 days; this part came 15 days late on average so far |
 
 `slip_range` = P10 / P50 / P90 days after the confirmed date.
 

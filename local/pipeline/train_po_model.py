@@ -14,7 +14,7 @@ from sklearn.metrics import roc_auc_score, brier_score_loss, mean_absolute_error
 
 from config import (TODAY, TEST_START, TEST_END, OUT_DIR, DATA_DIR, SEED,
                     LABEL_MATURITY_DAYS, LATE_THRESHOLD_DAYS, VERY_LATE_DAYS, WATCH_WINDOW)
-from features import load_erp, build_snapshots, FEATURES, READABLE
+from features import load_erp, build_snapshots, reason_text, FEATURES
 
 QUANTILES = [0.1, 0.5, 0.9]
 PARAMS = dict(n_estimators=400, learning_rate=0.05, num_leaves=31, min_child_samples=50,
@@ -136,18 +136,22 @@ def rolling_po_backtest(snaps, changes, last_date, folds=4, latest=None):
 
 
 def top_reasons(model, df, k=3):
-    """Per-row SHAP values from LightGBM -> the k features pushing risk up the most."""
+    """Per-row SHAP values from LightGBM -> the k features pushing risk up the most, as plain text."""
+    if df.empty:
+        return []
     contrib = model.predict(df[FEATURES], pred_contrib=True)[:, :-1]
+    contrib[:, FEATURES.index("days_to_confirmed_due")] = 0         # every list shows the due date anyway
     values = [df[f].tolist() for f in FEATURES]          # plain Python numbers, also for 32-bit columns
     reasons = []
-    for i, best in enumerate(np.argsort(-contrib, axis=1)[:, :k]):
-        txt = []
-        for j in best[contrib[i, best] > 0]:
-            v = values[j][i]
-            if isinstance(v, float):
-                v = "unknown" if np.isnan(v) else int(v) if v.is_integer() else round(v, 2)
-            txt.append(f"{READABLE.get(FEATURES[j], FEATURES[j])} = {v}")
-        reasons.append("; ".join(txt))
+    for i, order in enumerate(np.argsort(-contrib, axis=1)):
+        texts = []
+        for j in order[contrib[i, order] > 0]:
+            text = reason_text(FEATURES[j], values[j][i])
+            if text and text not in texts:               # two inputs can say the same, e.g. "still the original date"
+                texts.append(text)
+            if len(texts) == k:
+                break
+        reasons.append("; ".join(texts))
     return reasons
 
 
@@ -207,6 +211,8 @@ def evaluate_watch_list(train, test, models, changes, shares=(0.01, 0.05, 0.10, 
         r = {"list": f"riskiest {share:.0%}", "rows checked": len(hits)}
         for label, late in (("late", test.is_late), ("very late", very_late)):
             r.update({f"{label}: {name}": late.loc[idx].mean() for name, idx in top.items()})
+        for name in ("model", "all lines"):                           # many of these: ask whether the POs are on hold
+            r[f"still not received: {name}"] = test.received_date.loc[top[name]].isna().mean()
         r["days of warning"] = days_of_warning(hits[hits.is_late == 1], changes).median()
         rows.append(r)
     return pd.DataFrame(rows)

@@ -34,7 +34,8 @@ def write_report(m1, m2, m3=None):
     risk = fmt(scored.sort_values("p_late", ascending=False).head(10))
     n_overdue = int((due_in < 0).sum())
     watch = m1["watch"]
-    quarters = m1["rolling_watch"]
+    # "still not received" matters for real data; every test line of the demo has arrived
+    watch_test, quarters = (t.loc[:, ~t.columns.str.startswith("still not received")] for t in (m1["watch_test"], m1["rolling_watch"]))
     quarters = quarters[["test quarter", *quarters.columns.drop("test quarter")]]
     top_builds = b.sort_values("revenue_at_risk_musd", ascending=False).head(12)
     exp = m2["expedite"].dropna(subset=["po_line_id"]).head(12)
@@ -86,7 +87,7 @@ supplier and part. The table shows how many of the listed lines really came late
 (more than {VERY_LATE_DAYS} days). "Simple rule" is the same list made without ML, from the past of the same supplier. "Days of
 warning": until the date was moved or passed in the ERP (median of the lines that came late).
 
-{md_table(m1['watch_test'], "{:.3f}")}
+{md_table(watch_test, "{:.3f}")}
 
 The riskiest 5% in earlier quarters:
 

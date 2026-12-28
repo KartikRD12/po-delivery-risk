@@ -201,3 +201,34 @@ def test_simple_rule_uses_the_past_of_the_same_supplier():
     test = pd.DataFrame({"supplier_id": ["S2", "NEW", "S1"], "shipped_stage": 0, "days_to_confirmed_due": 25}, index=[5, 1, 3])
     rate = tpm.simple_rule(train, test, late)
     assert list(rate.index) == [5, 1, 3] and rate[5] < 0.02 and rate[1] == late.mean() and 0.88 < rate[3] < 0.9
+
+
+def test_reasons_are_written_for_buyers():
+    """Every model input has a plain text, or none if the value says nothing to a buyer."""
+    for name in features.FEATURES:
+        texts = features.READABLE[name]
+        values = ["X"] if name in features.CATEGORICAL_FEATURES else range(len(texts)) if isinstance(texts, list) else [12.0, 0.37, 0.0, np.nan]
+        got = [features.reason_text(name, v) for v in values]
+        assert any(got) and not any(bad in text for text in got for bad in ("nan", "unknown days", "{", "|", "_", " = ")), (name, got)
+        assert not any(text.startswith("-") or text.endswith("-") for text in got), (name, got)
+    assert features.reason_text("sup_late_rate_365d", 0.87) == "supplier was late in 87% of its deliveries (12 months)"
+    assert features.reason_text("part_mean_slip_hist", -4.0) == "this part came 4 days early on average so far"
+    assert features.reason_text("n_date_changes", 0.0) == "still the original date"
+    assert features.reason_text("shipped_stage", 0.0) == "nothing shipped yet"
+    assert features.reason_text("due_month", 12) == "due in December"
+    for name, value in (("due_quarter_end", 0), ("is_acked", 1), ("days_open_unacked", 0.0), ("sup_overdue_share", np.nan)):
+        assert features.reason_text(name, value) == "", name
+    assert features.reason_text("log_unit_cost", float(np.log1p(1250))) == "unit price is about $1,250"
+
+
+def test_reasons_do_not_repeat_and_skip_the_due_date():
+    class Model:                                          # the inputs in FEATURES order, all pushing the risk up
+        def predict(self, X, pred_contrib):
+            return np.tile(np.arange(X.shape[1] + 1, 0, -1.0), (len(X), 1))
+    df = pd.DataFrame({c: "X" if c in features.CATEGORICAL_FEATURES else 0.0 for c in features.FEATURES}, index=[7, 8]).assign(
+        days_to_ack=np.nan)                               # is_acked = 0 and days_to_ack = missing mean the same
+    first = [f for f in features.FEATURES if f != "days_to_confirmed_due"]
+    got = tpm.top_reasons(Model(), df, k=len(first))[0].split("; ")
+    assert "" not in got and len(got) == len(set(got)) and got.count("no supplier confirmation recorded") == 1
+    assert not any(t.startswith("due in 0 days") for t in got) and got[0] == features.reason_text(first[0], 0.0)
+    assert len(tpm.top_reasons(Model(), df)[0].split("; ")) == 3 and tpm.top_reasons(Model(), df[:0]) == []
