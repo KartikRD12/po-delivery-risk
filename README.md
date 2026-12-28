@@ -39,6 +39,8 @@ dbx/                        Databricks
   read_results.py           one cell that explains the saved results in plain words, for the whole plant
   check_sap_copy.sql        query for the SQL Editor: how up to date is the SAP copy? An old copy makes POs look late
   compare_train_test.sql    query for the SQL Editor: scores on train, on test and without ML
+  watch_list_top.sql        query for the SQL Editor: only the riskiest 5% of the watch list, with a first idea what to do
+  watch_list_totals.sql     query for the SQL Editor: the whole watch list as one small table (rows, value, what to do)
   results/README.md         which result may be shared, and how
 docs/
   PO_Delivery_Risk_Overview.pptx   9-slide overview deck
@@ -93,6 +95,9 @@ EORD, AUFK, AFKO, AFPO and RESB. If available, it also reads T024 (names of the 
 **To read the results,** paste `dbx/read_results.py` into a new cell and run it (line 5 = the same schema). It adds up all buyers and all
 outside suppliers: how good the list is, how many deliveries will probably come late by month, which suppliers they come
 from, and the 50 riskiest POs. It takes about a minute and trains nothing.
+
+**The watch list can have thousands of rows.** Work with the riskiest 5% only: `dbx/watch_list_top.sql` shows them and separates
+POs whose date was moved again and again (still needed?) from the others (call the supplier).
 
 `po_watch_list`, `po_risk_scores` and the tables of use case 2 hold suppliers, parts, PO numbers or values. With real data,
 keep them inside the company and pass on only `po_results_to_share`, the last table of the notebook (see
