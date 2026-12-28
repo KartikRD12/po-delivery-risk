@@ -94,6 +94,15 @@ The riskiest 5% in earlier quarters:
 
 {md_table(quarters, "{:.3f}")}
 
+### Train vs test: does the model learn or memorise?
+
+"Train" = the weeks the model has learned from, "test" = the later quarter it has never seen, "test without ML" = the same
+quarter with the simple rule (for dates: the date in the ERP). Only lines that can be on the watch list. What counts is that
+test is clearly better than "test without ML". Train usually looks better than test, because the model has seen those
+answers. To compare train with test, use AUC: it does not depend on how many rows came late.
+
+{md_table(m1['train_test'], "{:.1f}")}
+
 ### Are the chances right? (does "80%" on the watch list mean 80%?)
 
 All rows of the weekly lists of the test quarter, grouped by the chance the list showed. "really" is the share that came late.

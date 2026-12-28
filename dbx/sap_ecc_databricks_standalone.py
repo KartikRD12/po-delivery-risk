@@ -109,8 +109,8 @@ def full_name(schema):     # "schema" -> "catalog.schema" when a catalog is set
 
 # The notebook creates these tables in output_schema. po_watch_list, po_risk_scores and the last two hold suppliers, parts, PO
 # numbers or values: keep them inside the company. To pass results on, use po_results_to_share (totals only).
-RESULT_TABLES = ["po_watch_list", "po_risk_scores", "po_watch_list_test", "po_chance_check", "po_on_time", "po_model_metrics",
-                 "po_model_backtest", "po_model_by_timing", "po_model_monitoring", "po_results_to_share",
+RESULT_TABLES = ["po_watch_list", "po_risk_scores", "po_watch_list_test", "po_train_vs_test", "po_chance_check", "po_on_time",
+                 "po_model_metrics", "po_model_backtest", "po_model_by_timing", "po_model_monitoring", "po_results_to_share",
                  "build_risk", "expedite_list"]                   # the last two only with use case 2
 SRC, OUT = full_name(SAP_SCHEMA), full_name(OUTPUT_SCHEMA)
 if OUT:      # find out now, not after half an hour, whether the results can be saved
@@ -127,7 +127,7 @@ if OUT:      # find out now, not after half an hour, whether the results can be 
     if others:
         raise ValueError(f"{OUT} already has a table named {', '.join(others)} that is not from this notebook. "
                          "Choose another output_schema, so that nothing is overwritten.")
-    print(f"Results will be saved in {OUT} as {', '.join(RESULT_TABLES[:10])}")
+    print(f"Results will be saved in {OUT} as {', '.join(RESULT_TABLES[:-2])}")
 else:
     print("output_schema is blank: results will only be shown, NOT saved. To save them, stop and fill it in first.")
 
@@ -651,6 +651,49 @@ def check_chances(models, test):
     return pd.concat(tables, ignore_index=True)[["alarm", "chance", "rows", "shown", "really"]]
 
 
+MEASURES = {
+    "rows": "how many rows were checked",
+    "late rate": f"of 100 rows, how many came late (more than {LATE_THRESHOLD_DAYS} days)",
+    "top of the list": "of 100 rows in the riskiest 5% of the watch list, how many came late",
+    "precision": "of 100 rows called late (chance above 50%), how many came late",
+    "recall": "of 100 late rows, how many were called late",
+    "accuracy": "of 100 rows, how many were called right, late or on time",
+    "AUC": "of 100 pairs (one late, one on time), how often the late one has the higher chance; 50 = coin toss",
+    "MAE": "average error of the date, in days",
+    "median error": "half of the dates were off by less than this, in days",
+    "coverage": "of 100 rows, how many came inside the predicted range of days; target 80"}
+
+
+def train_vs_test(train, test, models, widen=0.0):
+    """All scores in one table: on the weeks the model has learned from (train), on the later quarter it has never seen
+    (test), and for that quarter without ML (simple rule; for dates: the date in the ERP). Only lines that can be on the
+    watch list. Train usually looks better, because the model has seen those answers; compare the two by AUC, which does
+    not depend on the late rate. What counts is test against "test without ML": if they are about equal, the model has
+    memorised the past instead of learning from it."""
+    def scores(df, risk, chance, days, low=None, high=None):
+        late, slip, called = df.is_late == 1, df.slip_vs_confirmed, chance > 0.5
+        lists = [watch_list(week, risk).index for _, week in df.groupby("snapshot_date")]
+        top = np.concatenate([w[:max(1, round(0.05 * len(w)))] for w in lists])
+        error = (slip - days).abs()
+        return {"rows": len(df), "late rate": 100 * late.mean(), "top of the list": 100 * late[top].mean(),
+                "precision": 100 * late[called].mean(), "recall": 100 * called[late].mean(),
+                "accuracy": 100 * (called == late).mean(),
+                "AUC": 100 * roc_auc_score(late, chance) if late.nunique() == 2 else np.nan,
+                "MAE": error.mean(), "median error": error.median(),
+                "coverage": np.nan if low is None else 100 * ((slip >= low) & (slip <= high)).mean()}
+    result = {"train": {}, "test": {}, "test without ML": {}}
+    for name, df in (("train", train[can_still_act(train)]), ("test", test[can_still_act(test)])):
+        if len(df):
+            p = predict(models, df, widen)
+            result[name] = scores(df, p.p_late + p.p_very_late, p.p_late, p.slip_p50, p.slip_p10, p.slip_p90)
+    if len(df):                                                      # df = the test rows
+        rule = simple_rule(train, df, train.is_late)
+        very_late = simple_rule(train, df, train.slip_vs_confirmed > VERY_LATE_DAYS)
+        result["test without ML"] = scores(df, rule + very_late, rule, 0.0)
+    table = pd.DataFrame(result, columns=list(result), dtype=float).reindex(list(MEASURES)).rename_axis("measure").reset_index()
+    return table.assign(meaning=list(MEASURES.values()))
+
+
 def precision_recall_at_top(y, score, frac=0.10):
     n = max(1, int(len(score) * frac))
     top = np.argsort(-np.asarray(score))[:n]
@@ -744,6 +787,8 @@ def main():
     print(watch_test.round(3).to_string(index=False))
     chances = check_chances(models, test)
     print(chances.round(3).to_string(index=False))
+    train_test = train_vs_test(train, test, models, widen)
+    print(train_test.round(1).to_string(index=False))
 
     # --- final model: all labeled history, labels as known today ---
     final_train = mature(snaps, TODAY)
@@ -767,7 +812,7 @@ def main():
     rolling, rolling_watch = rolling_po_backtest(snaps, ch, TODAY)
     print(rolling.round(3).to_string(index=False))
     print(rolling_watch.round(3).to_string(index=False))
-    return dict(metrics=metrics, rolling=rolling, watch_test=watch_test, rolling_watch=rolling_watch, coverage=coverage, raw_coverage=raw_cov, widen=widen, chances=chances, importance=imp,
+    return dict(metrics=metrics, rolling=rolling, watch_test=watch_test, rolling_watch=rolling_watch, coverage=coverage, raw_coverage=raw_cov, widen=widen, chances=chances, train_test=train_test, importance=imp,
                 n_train=len(train), n_test=len(test), scored=scored[keep], watch=watch[keep])
 
 
@@ -1768,6 +1813,7 @@ watch_test = tpm.evaluate_watch_list(train, test, models, erp_changes)
 watch_test.insert(0, "test quarter", f"{test_start.date()} to {test_end.date()}")
 watch_test = pd.concat([watch_test, earlier.iloc[1:]], ignore_index=True)       # row 0 = the quarter tested above
 chance_check = tpm.check_chances(models, test)
+train_test = tpm.train_vs_test(train, test, models, widen)
 print(f"  done after {time.time() - started:.0f} s", flush=True)
 
 print(f"""
@@ -1780,6 +1826,14 @@ The list only holds lines due in {config.WATCH_WINDOW[0]} to {config.WATCH_WINDO
 - days of warning = until the date was moved or passed in SAP (median of the lines that came late)
 Tested on a random {keep:.0%} of the PO lines.""")
 show(watch_test)
+print(f"""
+TRAIN vs TEST: all scores of the model in one table, for the lines that can be on the watch list.
+- train = the weeks the model has learned from, test = the later quarter it has never seen ({test_start.date()} to {test_end.date()})
+- test_without_ml = the same quarter with the simple rule (for dates: the date in SAP)
+How to read it: judge the model by test only. It is good if test is clearly better than test_without_ml. If they are about equal,
+the model has only memorised the past. Train usually looks better than test, because the model has seen those answers. To compare
+train with test, use the row AUC: it does not depend on how many rows came late.""")
+show(train_test.round(1))
 print("""Are the chances on the watch list right? shown = the average chance the list showed, really = the share that came late.
 All rows of the weekly lists of the latest test quarter. If the two differ, trust the order of the list, not the percentage.""")
 show(chance_check)
@@ -2060,6 +2114,7 @@ def save(name, pdf):
 outputs = {
     "po_watch_list": watch,
     "po_watch_list_test": watch_test,
+    "po_train_vs_test": train_test.assign(nr=range(1, len(train_test) + 1)),
     "po_chance_check": chance_check,
     "po_risk_scores": scored,
     "build_risk": build_risk,
@@ -2192,6 +2247,7 @@ reasons = (watch.why[watch.tier.isin(["riskiest 1%", "riskiest 5%"])].astype(str
 to_share = pd.concat([
     as_rows("run", facts, ["fact"]),
     as_rows("watch list test", watch_test, ["test quarter", "list"]),
+    as_rows("train vs test", train_test, ["measure"]),
     as_rows("are the chances right", chance_check, ["alarm", "chance"]),
     as_rows("test by due date", timing, ["group"]),
     as_rows("model against simple methods", metrics, ["approach"]),

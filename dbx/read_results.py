@@ -42,6 +42,14 @@ print(f"""
    Of 100 rows at the top of the list (riskiest 5%), {100 * t.m1:.0f} to {100 * t.m2:.0f} really came late (last {t.quarters} quarters).
    If you choose by a simple rule (how late was this supplier before?): {100 * t.s1:.0f} to {100 * t.s2:.0f}. If you choose at random: {100 * t.a1:.0f} to {100 * t.a2:.0f}.
    The model was better than the simple rule in {t.better} of {t.quarters} quarters. Warning time: {t.d1 or 0:.0f} to {t.d2 or 0:.0f} days.""")
+if spark.catalog.tableExists(f"{SCHEMA}.po_train_vs_test"):
+    print("""
+   Train vs test: train = the weeks the model has learned from, test = the later quarter it has never seen, test_without_ml = the same
+   quarter with the simple rule (for dates: the date in SAP). Judge the model by test: it is good if test is clearly better than
+   test_without_ml. Train usually looks better, because the model has seen those answers. To compare train with test, use the row
+   AUC: it does not depend on how many rows came late.""")
+    display(spark.sql(f"""SELECT measure, round(train, 1) AS train, round(test, 1) AS test, round(test_without_ml, 1) AS test_without_ml, meaning
+                          FROM {SCHEMA}.po_train_vs_test WHERE {RUN} ORDER BY nr"""))
 
 w = ask(f"{WHOLE_LIST} SELECT count(*) AS n, sum(open_lines) AS lines, sum(late) AS late, count(DISTINCT supplier) AS suppliers FROM whole")
 if w.n:

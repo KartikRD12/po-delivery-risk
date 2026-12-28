@@ -78,6 +78,7 @@ EORD, AUFK, AFKO, AFPO and RESB. If available, it also reads T024 (names of the 
 |---|---|
 | `po_watch_list` | **for buyers:** lines due in 15 to 90 days and not shipped in full, riskiest first, one row per supplier and part, with the reasons in plain words and how often the date was moved |
 | `po_watch_list_test` | how often such a list was right in the last 4 quarters, compared with a simple rule without ML, and how many of its lines have still not arrived |
+| `po_train_vs_test` | all scores in one table: on the data the model has learned from, on new data, and without ML |
 | `po_chance_check` | does "80% chance" on the watch list mean 80%? Shown chance against what really happened |
 | `po_on_time` | how late deliveries really are, every PO line counted once |
 | `po_risk_scores` | every open PO line: chance of > 7 and > 30 days late, delay range (reasons only for the watch list) |
@@ -228,6 +229,25 @@ The riskiest 5% in the 4 quarters: 82 to 98% with the model, 58 to 88% with the 
 weeks; counted only once, it is 80 to 96% with the model and 59 to 90% with the simple rule. The warning came about 18 to 29 days
 before the date was moved or passed. Very late lines (more than 30 days) are rare in this synthetic data and hard to
 predict there; real data usually has more of them.
+
+**Train vs test.** `train_vs_test` puts all scores side by side: on the weeks the model has learned from (train), on the later
+quarter it has never seen (test), and for that quarter without ML. The model is good if test is clearly better than "without ML";
+if both are about equal, it has only memorised the past. Train usually looks better than test, because the model has seen those
+answers. To compare train with test, use AUC: the other scores also move with the share of late rows.
+
+| Measure | In plain words | Train | Test | Test without ML | Good is |
+|---|---|---|---|---|---|
+| Top of the list | of 100 rows in the riskiest 5% of the watch list, how many came late | 99.6 | **95.2** | 83.7 | test clearly above "without ML" |
+| Precision | of 100 rows called late (chance above 50%), how many came late | 84.1 | **84.0** | 80.6 | clearly above the late rate (42.9) |
+| Recall | of 100 late rows, how many were called late | 68.0 | **52.8** | 19.1 | test clearly above "without ML" |
+| Accuracy | of 100 rows, how many were called right, late or on time | 88.2 | **75.5** | 63.3 | test clearly above "without ML" |
+| AUC | of 100 pairs (one late, one on time), how often the late one has the higher chance | 93.6 | **83.9** | 72.6 | 100 = perfect, 50 = coin toss |
+| MAE | average error of the date, in days | 3.4 | **5.4** | 9.2 | lower than the date in the ERP |
+| Coverage | of 100 rows, how many came inside the predicted range | 83.2 | **77.6** | | close to 80 |
+
+Why is train better than test? In 4 quarters, the AUC is 95 on PO lines the model has learned from, 90 on other PO lines from the
+same weeks and 83 on the later quarter. So 5 points are memorising, and 7 points come from later weeks being different. Stricter
+model settings (15 instead of 31 leaves, at least 1,000 rows per leaf) make the gap smaller, but not the test better (AUC 83 with both).
 
 **Are the chances right?** In the test quarter, rows shown with a chance of 90 to 100% came late in 95% of the cases, rows with
 80 to 90% in 84% and rows with 60 to 80% in 75%. In the three earlier quarters the top was still about right (87 to 94%), but

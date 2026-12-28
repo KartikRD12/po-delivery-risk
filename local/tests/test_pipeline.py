@@ -264,3 +264,30 @@ def test_chances_are_compared_with_what_really_happened(monkeypatch):
     assert got.loc[("very late", "0-20%"), "rows"] == 15 and abs(got.loc[("very late", "0-20%"), "really"] - 2 / 15) < 1e-9
     assert len(got) == 3 and abs(got.loc[("late", "80-90%"), "shown"] - 0.85) < 1e-9
     assert tpm.check_chances(None, test.assign(shipped_stage=2)).empty           # nothing to call about: empty, no error
+
+
+def test_train_vs_test_shows_a_model_that_only_memorised(monkeypatch):
+    def rows(first, late, supplier):                      # 20 rows a week, every supplier + part once a week
+        n = len(late)
+        return pd.DataFrame({"po_line_id": [f"{first}-{i}" for i in range(n)], "supplier_id": supplier, "part_id": [f"P{i}" for i in range(n)],
+                             "shipped_stage": 0, "days_to_confirmed_due": 30, "snapshot_date": D(first), "is_late": late,
+                             "slip_vs_confirmed": [40 if x else 0 for x in late]}, index=range(1000 * len(first) + int(first[-2:]) * 100, 1000 * len(first) + int(first[-2:]) * 100 + n))
+    train = rows("2025-01-06", [1] * 10 + [0] * 10, ["A"] * 10 + ["B"] * 10)
+    test = rows("2025-06-02", [1, 0] * 10, ["A"] * 10 + ["B"] * 10)
+    overdue = rows("2025-06-09", [1], ["A"]).assign(days_to_confirmed_due=-20)                 # nothing to call about: not counted
+    test = pd.concat([test, overdue])
+    chance = pd.Series([.9] * 10 + [.1] * 10, index=train.index)                               # knows every answer of the training weeks
+    chance = pd.concat([chance, pd.Series([.9] * 10 + [.1] * 10 + [.99], index=test.index)])   # on new weeks it is a coin toss
+    fake = pd.DataFrame({"p_late": chance, "p_very_late": 0.0, "slip_p10": -5.0, "slip_p50": (chance > .5) * 40.0, "slip_p90": 20.0})
+    monkeypatch.setattr(tpm, "predict", lambda models, df, widen=0.0: fake.loc[df.index])
+    t = tpm.train_vs_test(train, test, None).set_index("measure")
+    assert list(t.columns) == ["train", "test", "test without ML", "meaning"] and list(t.index) == list(tpm.MEASURES)
+    t = t.drop(columns="meaning")
+    assert t.loc["rows"].tolist() == [20, 20, 20]
+    assert t.loc["late rate"].tolist() == [50, 50, 50]
+    names = ["top of the list", "precision", "recall", "accuracy", "AUC", "MAE", "coverage"]
+    assert t.train[names].tolist() == [100, 100, 100, 100, 100, 0, 50]
+    assert t.test[names].tolist() == [100, 50, 50, 50, 50, 20, 50]
+    assert t["test without ML"][names[1:-1]].tolist() == [50, 50, 50, 50, 20] and np.isnan(t["test without ML"]["coverage"])
+    nothing = tpm.train_vs_test(train, overdue, None)                                          # no line to call about: no error
+    assert nothing.test.isna().all() and nothing.train.notna().all()

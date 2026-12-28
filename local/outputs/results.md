@@ -54,6 +54,26 @@ The riskiest 5% in earlier quarters:
 | 2024-06-17 to 2024-09-09 | riskiest 5% | 104 | 49 | 12 | 0.817 | 0.692 | 0.215 | 0.000 | 0.010 | 0.008 | 0.796 | 0.753 | 0.230 | 24.000 |
 | 2024-03-18 to 2024-06-10 | riskiest 5% | 104 | 57 | 10 | 0.913 | 0.577 | 0.166 | 0.067 | 0.019 | 0.017 | 0.877 | 0.587 | 0.185 | 23.000 |
 
+### Train vs test: does the model learn or memorise?
+
+"Train" = the weeks the model has learned from, "test" = the later quarter it has never seen, "test without ML" = the same
+quarter with the simple rule (for dates: the date in the ERP). Only lines that can be on the watch list. What counts is that
+test is clearly better than "test without ML". Train usually looks better than test, because the model has seen those
+answers. To compare train with test, use AUC: it does not depend on how many rows came late.
+
+| measure | train | test | test without ML | meaning |
+|---|---|---|---|---|
+| rows | 164290.0 | 39128.0 | 39128.0 | how many rows were checked |
+| late rate | 26.3 | 42.9 | 42.9 | of 100 rows, how many came late (more than 7 days) |
+| top of the list | 99.6 | 95.2 | 83.7 | of 100 rows in the riskiest 5% of the watch list, how many came late |
+| precision | 84.1 | 84.0 | 80.6 | of 100 rows called late (chance above 50%), how many came late |
+| recall | 68.0 | 52.8 | 19.1 | of 100 late rows, how many were called late |
+| accuracy | 88.2 | 75.5 | 63.3 | of 100 rows, how many were called right, late or on time |
+| AUC | 93.6 | 83.9 | 72.6 | of 100 pairs (one late, one on time), how often the late one has the higher chance; 50 = coin toss |
+| MAE | 3.4 | 5.4 | 9.2 | average error of the date, in days |
+| median error | 2.0 | 3.2 | 6.0 | half of the dates were off by less than this, in days |
+| coverage | 83.2 | 77.6 |  | of 100 rows, how many came inside the predicted range of days; target 80 |
+
 ### Are the chances right? (does "80%" on the watch list mean 80%?)
 
 All rows of the weekly lists of the test quarter, grouped by the chance the list showed. "really" is the share that came late.

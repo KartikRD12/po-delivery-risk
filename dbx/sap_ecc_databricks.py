@@ -109,8 +109,8 @@ def full_name(schema):     # "schema" -> "catalog.schema" when a catalog is set
 
 # The notebook creates these tables in output_schema. po_watch_list, po_risk_scores and the last two hold suppliers, parts, PO
 # numbers or values: keep them inside the company. To pass results on, use po_results_to_share (totals only).
-RESULT_TABLES = ["po_watch_list", "po_risk_scores", "po_watch_list_test", "po_chance_check", "po_on_time", "po_model_metrics",
-                 "po_model_backtest", "po_model_by_timing", "po_model_monitoring", "po_results_to_share",
+RESULT_TABLES = ["po_watch_list", "po_risk_scores", "po_watch_list_test", "po_train_vs_test", "po_chance_check", "po_on_time",
+                 "po_model_metrics", "po_model_backtest", "po_model_by_timing", "po_model_monitoring", "po_results_to_share",
                  "build_risk", "expedite_list"]                   # the last two only with use case 2
 SRC, OUT = full_name(SAP_SCHEMA), full_name(OUTPUT_SCHEMA)
 if OUT:      # find out now, not after half an hour, whether the results can be saved
@@ -127,7 +127,7 @@ if OUT:      # find out now, not after half an hour, whether the results can be 
     if others:
         raise ValueError(f"{OUT} already has a table named {', '.join(others)} that is not from this notebook. "
                          "Choose another output_schema, so that nothing is overwritten.")
-    print(f"Results will be saved in {OUT} as {', '.join(RESULT_TABLES[:10])}")
+    print(f"Results will be saved in {OUT} as {', '.join(RESULT_TABLES[:-2])}")
 else:
     print("output_schema is blank: results will only be shown, NOT saved. To save them, stop and fill it in first.")
 
@@ -819,6 +819,7 @@ watch_test = tpm.evaluate_watch_list(train, test, models, erp_changes)
 watch_test.insert(0, "test quarter", f"{test_start.date()} to {test_end.date()}")
 watch_test = pd.concat([watch_test, earlier.iloc[1:]], ignore_index=True)       # row 0 = the quarter tested above
 chance_check = tpm.check_chances(models, test)
+train_test = tpm.train_vs_test(train, test, models, widen)
 print(f"  done after {time.time() - started:.0f} s", flush=True)
 
 print(f"""
@@ -831,6 +832,14 @@ The list only holds lines due in {config.WATCH_WINDOW[0]} to {config.WATCH_WINDO
 - days of warning = until the date was moved or passed in SAP (median of the lines that came late)
 Tested on a random {keep:.0%} of the PO lines.""")
 show(watch_test)
+print(f"""
+TRAIN vs TEST: all scores of the model in one table, for the lines that can be on the watch list.
+- train = the weeks the model has learned from, test = the later quarter it has never seen ({test_start.date()} to {test_end.date()})
+- test_without_ml = the same quarter with the simple rule (for dates: the date in SAP)
+How to read it: judge the model by test only. It is good if test is clearly better than test_without_ml. If they are about equal,
+the model has only memorised the past. Train usually looks better than test, because the model has seen those answers. To compare
+train with test, use the row AUC: it does not depend on how many rows came late.""")
+show(train_test.round(1))
 print("""Are the chances on the watch list right? shown = the average chance the list showed, really = the share that came late.
 All rows of the weekly lists of the latest test quarter. If the two differ, trust the order of the list, not the percentage.""")
 show(chance_check)
@@ -1111,6 +1120,7 @@ def save(name, pdf):
 outputs = {
     "po_watch_list": watch,
     "po_watch_list_test": watch_test,
+    "po_train_vs_test": train_test.assign(nr=range(1, len(train_test) + 1)),
     "po_chance_check": chance_check,
     "po_risk_scores": scored,
     "build_risk": build_risk,
@@ -1243,6 +1253,7 @@ reasons = (watch.why[watch.tier.isin(["riskiest 1%", "riskiest 5%"])].astype(str
 to_share = pd.concat([
     as_rows("run", facts, ["fact"]),
     as_rows("watch list test", watch_test, ["test quarter", "list"]),
+    as_rows("train vs test", train_test, ["measure"]),
     as_rows("are the chances right", chance_check, ["alarm", "chance"]),
     as_rows("test by due date", timing, ["group"]),
     as_rows("model against simple methods", metrics, ["approach"]),
