@@ -91,8 +91,8 @@ EORD, AUFK, AFKO, AFPO and RESB. If available, it also reads T024 (names of the 
 outside suppliers: how good the list is, how many deliveries will probably come late by month, which suppliers they come
 from, and the 50 riskiest POs. It takes about a minute and trains nothing.
 
-`po_watch_list`, `po_risk_scores` and the tables of use case 2 hold suppliers, parts, PO numbers or values: keep them inside
-the company. To pass results on, download only `po_results_to_share`, the last table of the notebook (see
+`po_watch_list`, `po_risk_scores` and the tables of use case 2 hold suppliers, parts, PO numbers or values. With real data,
+keep them inside the company and pass on only `po_results_to_share`, the last table of the notebook (see
 [dbx/results](dbx/results/README.md)).
 
 All models are logged to MLflow. Things to know before trusting the numbers:
