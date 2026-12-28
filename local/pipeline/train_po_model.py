@@ -208,14 +208,31 @@ def evaluate_watch_list(train, test, models, changes, shares=(0.01, 0.05, 0.10, 
         top = {name: [w.index[:max(1, round(share * len(w)))] for w in weeks if len(w)] for name, weeks in lists.items()}
         top = {name: np.concatenate(weeks) if weeks else [] for name, weeks in top.items()} | {"all lines": everything}
         hits = test.loc[top["model"]]
-        r = {"list": f"riskiest {share:.0%}", "rows checked": len(hits)}
+        r = {"list": f"riskiest {share:.0%}", "rows checked": len(hits),        # a line can be on the list for several weeks
+             "different PO lines": hits.po_line_id.nunique(), "suppliers": hits.supplier_id.nunique()}
         for label, late in (("late", test.is_late), ("very late", very_late)):
             r.update({f"{label}: {name}": late.loc[idx].mean() for name, idx in top.items()})
+        for name, idx in top.items():                                 # every PO counts once: the first week it is on the list
+            first = test.loc[idx, ["snapshot_date", "po_line_id", "is_late"]].sort_values("snapshot_date", kind="stable")
+            r[f"late, each PO once: {name}"] = first.drop_duplicates("po_line_id").is_late.mean()
         for name in ("model", "all lines"):                           # many of these: ask whether the POs are on hold
             r[f"still not received: {name}"] = test.received_date.loc[top[name]].isna().mean()
         r["days of warning"] = days_of_warning(hits[hits.is_late == 1], changes).median()
         rows.append(r)
     return pd.DataFrame(rows)
+
+
+def check_chances(models, test):
+    """Does "80% chance" on the watch list mean that 80 of 100 such rows come late? All rows of the weekly test lists."""
+    p = predict(models, test)
+    rows = pd.concat([watch_list(week, p.p_late + p.p_very_late) for _, week in test.groupby("snapshot_date")])
+    edges, tables = [0, 20, 40, 60, 80, 90, 100], []
+    for alarm, chance, days in (("late", p.p_late, LATE_THRESHOLD_DAYS), ("very late", p.p_very_late, VERY_LATE_DAYS)):
+        d = pd.DataFrame({"shown": chance[rows.index], "really": (rows.slip_vs_confirmed > days).astype(float)})
+        group = pd.cut(100 * d.shown, edges, include_lowest=True, labels=[f"{a}-{b}%" for a, b in zip(edges, edges[1:])])
+        t = d.groupby(group.astype(str).to_numpy()).agg(rows=("shown", "size"), shown=("shown", "mean"), really=("really", "mean"))
+        tables.append(t.sort_values("shown").rename_axis("chance").reset_index().assign(alarm=alarm))
+    return pd.concat(tables, ignore_index=True)[["alarm", "chance", "rows", "shown", "really"]]
 
 
 def precision_recall_at_top(y, score, frac=0.10):
@@ -248,13 +265,9 @@ def evaluate(train, test, models, widen):
     metrics = pd.DataFrame(rows)
     coverage = ((slip >= p.slip_p10) & (slip <= p.slip_p90)).mean()
 
-    calib = pd.DataFrame({"p": p.p_late, "y": y})
-    calib["bucket"] = pd.cut(calib.p, [0, .1, .2, .3, .5, .7, 1.0], include_lowest=True)
-    calib = calib.groupby("bucket", observed=True).agg(lines=("y", "size"),
-                                                       predicted=("p", "mean"), actual=("y", "mean"))
     imp = pd.Series(models["late"].booster_.feature_importance("gain"), index=FEATURES)
     imp = (imp / imp.sum()).sort_values(ascending=False).head(12)
-    return metrics, coverage, calib, imp
+    return metrics, coverage, imp
 
 
 def evaluate_by_timing(train, test, models, widen):
@@ -305,14 +318,16 @@ def main():
     print(f"[3] train rows={len(train):,}  test rows={len(test):,}")
 
     models = fit_models(train)
-    _, raw_cov, _, _ = evaluate(train, test, models, 0.0)
+    _, raw_cov, _ = evaluate(train, test, models, 0.0)
     widen, _ = heldout_errors(snaps, TEST_START, windows=1)
-    metrics, coverage, calib, imp = evaluate(train, test, models, widen)
+    metrics, coverage, imp = evaluate(train, test, models, widen)
     print(metrics.round(3).to_string(index=False))
     print(evaluate_by_timing(train, test, models, widen).round(3).to_string(index=False))
     print(f"    P10-P90 coverage: raw {raw_cov:.1%} -> conformal (+/-{widen:.1f}d) {coverage:.1%} (target 80%)")
     watch_test = evaluate_watch_list(train, test, models, ch)
     print(watch_test.round(3).to_string(index=False))
+    chances = check_chances(models, test)
+    print(chances.round(3).to_string(index=False))
 
     # --- final model: all labeled history, labels as known today ---
     final_train = mature(snaps, TODAY)
@@ -336,7 +351,7 @@ def main():
     rolling, rolling_watch = rolling_po_backtest(snaps, ch, TODAY)
     print(rolling.round(3).to_string(index=False))
     print(rolling_watch.round(3).to_string(index=False))
-    return dict(metrics=metrics, rolling=rolling, watch_test=watch_test, rolling_watch=rolling_watch, coverage=coverage, raw_coverage=raw_cov, widen=widen, calib=calib, importance=imp,
+    return dict(metrics=metrics, rolling=rolling, watch_test=watch_test, rolling_watch=rolling_watch, coverage=coverage, raw_coverage=raw_cov, widen=widen, chances=chances, importance=imp,
                 n_train=len(train), n_test=len(test), scored=scored[keep], watch=watch[keep])
 
 

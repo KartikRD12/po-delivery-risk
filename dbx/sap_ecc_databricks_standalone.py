@@ -13,7 +13,7 @@
 # MAGIC | 4 | Models for "more than 7 / 30 days late" and the delay range, tested on past quarters | `local/pipeline/train_po_model.py` |
 # MAGIC | 5 | **Watch list for buyers** (use case 1) | `local/pipeline/train_po_model.py` |
 # MAGIC | 6 | Optional: Monte Carlo clear-to-build + value at risk (use case 2) | `local/pipeline/clear_to_build.py` |
-# MAGIC | 7 | Save results as Delta tables + MLflow run | this notebook |
+# MAGIC | 7 | Save results as Delta tables + MLflow run, one table with totals to share | this notebook |
 # MAGIC
 # MAGIC **SAP tables used** (ECC standard names): EKKO, EKPO, EKET, EKES, EKBE, CDHDR, CDPOS, LFA1, MARA,
 # MAGIC MARC, EINA, EINE. Use case 2 also reads MARD, MBEW, EORD, AUFK, AFKO, AFPO, RESB. Optional: T024 (names of
@@ -107,6 +107,11 @@ def full_name(schema):     # "schema" -> "catalog.schema" when a catalog is set
     return f"{CATALOG}.{schema}" if CATALOG and schema and "." not in schema else schema
 
 
+# The notebook creates these tables in output_schema. po_watch_list, po_risk_scores and the last two hold suppliers, parts, PO
+# numbers or values: keep them inside the company. To pass results on, use po_results_to_share (totals only).
+RESULT_TABLES = ["po_watch_list", "po_risk_scores", "po_watch_list_test", "po_chance_check", "po_on_time", "po_model_metrics",
+                 "po_model_backtest", "po_model_by_timing", "po_model_monitoring", "po_results_to_share",
+                 "build_risk", "expedite_list"]                   # the last two only with use case 2
 SRC, OUT = full_name(SAP_SCHEMA), full_name(OUTPUT_SCHEMA)
 if OUT:      # find out now, not after half an hour, whether the results can be saved
     if OUT.split(".")[-1].lower() == SRC.split(".")[-1].lower():
@@ -117,6 +122,14 @@ if OUT:      # find out now, not after half an hour, whether the results can be 
     except Exception as exc:
         raise RuntimeError(f"Cannot save results in {OUT}: check that this schema exists and that you may create "
                            "tables there, or leave output_schema blank to only show the results.") from exc
+    others = [t for t in RESULT_TABLES if spark.catalog.tableExists(f"{OUT}.{t}")
+              and not {"as_of_date", "plants"} <= {c.lower() for c in spark.table(f"{OUT}.{t}").columns}]
+    if others:
+        raise ValueError(f"{OUT} already has a table named {', '.join(others)} that is not from this notebook. "
+                         "Choose another output_schema, so that nothing is overwritten.")
+    print(f"Results will be saved in {OUT} as {', '.join(RESULT_TABLES[:10])}")
+else:
+    print("output_schema is blank: results will only be shown, NOT saved. To save them, stop and fill it in first.")
 
 # Pipeline code, generated from local/pipeline by dbx/build_standalone.py: edit it there, not here
 import types
@@ -611,14 +624,31 @@ def evaluate_watch_list(train, test, models, changes, shares=(0.01, 0.05, 0.10, 
         top = {name: [w.index[:max(1, round(share * len(w)))] for w in weeks if len(w)] for name, weeks in lists.items()}
         top = {name: np.concatenate(weeks) if weeks else [] for name, weeks in top.items()} | {"all lines": everything}
         hits = test.loc[top["model"]]
-        r = {"list": f"riskiest {share:.0%}", "rows checked": len(hits)}
+        r = {"list": f"riskiest {share:.0%}", "rows checked": len(hits),        # a line can be on the list for several weeks
+             "different PO lines": hits.po_line_id.nunique(), "suppliers": hits.supplier_id.nunique()}
         for label, late in (("late", test.is_late), ("very late", very_late)):
             r.update({f"{label}: {name}": late.loc[idx].mean() for name, idx in top.items()})
+        for name, idx in top.items():                                 # every PO counts once: the first week it is on the list
+            first = test.loc[idx, ["snapshot_date", "po_line_id", "is_late"]].sort_values("snapshot_date", kind="stable")
+            r[f"late, each PO once: {name}"] = first.drop_duplicates("po_line_id").is_late.mean()
         for name in ("model", "all lines"):                           # many of these: ask whether the POs are on hold
             r[f"still not received: {name}"] = test.received_date.loc[top[name]].isna().mean()
         r["days of warning"] = days_of_warning(hits[hits.is_late == 1], changes).median()
         rows.append(r)
     return pd.DataFrame(rows)
+
+
+def check_chances(models, test):
+    """Does "80% chance" on the watch list mean that 80 of 100 such rows come late? All rows of the weekly test lists."""
+    p = predict(models, test)
+    rows = pd.concat([watch_list(week, p.p_late + p.p_very_late) for _, week in test.groupby("snapshot_date")])
+    edges, tables = [0, 20, 40, 60, 80, 90, 100], []
+    for alarm, chance, days in (("late", p.p_late, LATE_THRESHOLD_DAYS), ("very late", p.p_very_late, VERY_LATE_DAYS)):
+        d = pd.DataFrame({"shown": chance[rows.index], "really": (rows.slip_vs_confirmed > days).astype(float)})
+        group = pd.cut(100 * d.shown, edges, include_lowest=True, labels=[f"{a}-{b}%" for a, b in zip(edges, edges[1:])])
+        t = d.groupby(group.astype(str).to_numpy()).agg(rows=("shown", "size"), shown=("shown", "mean"), really=("really", "mean"))
+        tables.append(t.sort_values("shown").rename_axis("chance").reset_index().assign(alarm=alarm))
+    return pd.concat(tables, ignore_index=True)[["alarm", "chance", "rows", "shown", "really"]]
 
 
 def precision_recall_at_top(y, score, frac=0.10):
@@ -651,13 +681,9 @@ def evaluate(train, test, models, widen):
     metrics = pd.DataFrame(rows)
     coverage = ((slip >= p.slip_p10) & (slip <= p.slip_p90)).mean()
 
-    calib = pd.DataFrame({"p": p.p_late, "y": y})
-    calib["bucket"] = pd.cut(calib.p, [0, .1, .2, .3, .5, .7, 1.0], include_lowest=True)
-    calib = calib.groupby("bucket", observed=True).agg(lines=("y", "size"),
-                                                       predicted=("p", "mean"), actual=("y", "mean"))
     imp = pd.Series(models["late"].booster_.feature_importance("gain"), index=FEATURES)
     imp = (imp / imp.sum()).sort_values(ascending=False).head(12)
-    return metrics, coverage, calib, imp
+    return metrics, coverage, imp
 
 
 def evaluate_by_timing(train, test, models, widen):
@@ -708,14 +734,16 @@ def main():
     print(f"[3] train rows={len(train):,}  test rows={len(test):,}")
 
     models = fit_models(train)
-    _, raw_cov, _, _ = evaluate(train, test, models, 0.0)
+    _, raw_cov, _ = evaluate(train, test, models, 0.0)
     widen, _ = heldout_errors(snaps, TEST_START, windows=1)
-    metrics, coverage, calib, imp = evaluate(train, test, models, widen)
+    metrics, coverage, imp = evaluate(train, test, models, widen)
     print(metrics.round(3).to_string(index=False))
     print(evaluate_by_timing(train, test, models, widen).round(3).to_string(index=False))
     print(f"    P10-P90 coverage: raw {raw_cov:.1%} -> conformal (+/-{widen:.1f}d) {coverage:.1%} (target 80%)")
     watch_test = evaluate_watch_list(train, test, models, ch)
     print(watch_test.round(3).to_string(index=False))
+    chances = check_chances(models, test)
+    print(chances.round(3).to_string(index=False))
 
     # --- final model: all labeled history, labels as known today ---
     final_train = mature(snaps, TODAY)
@@ -739,7 +767,7 @@ def main():
     rolling, rolling_watch = rolling_po_backtest(snaps, ch, TODAY)
     print(rolling.round(3).to_string(index=False))
     print(rolling_watch.round(3).to_string(index=False))
-    return dict(metrics=metrics, rolling=rolling, watch_test=watch_test, rolling_watch=rolling_watch, coverage=coverage, raw_coverage=raw_cov, widen=widen, calib=calib, importance=imp,
+    return dict(metrics=metrics, rolling=rolling, watch_test=watch_test, rolling_watch=rolling_watch, coverage=coverage, raw_coverage=raw_cov, widen=widen, chances=chances, importance=imp,
                 n_train=len(train), n_test=len(test), scored=scored[keep], watch=watch[keep])
 
 
@@ -1590,9 +1618,10 @@ if lines.empty:
     raise ValueError("No usable PO lines left after filtering: check the as-of date and the goods receipts.")
 del ekbe, gr, rec, target, latest_due      # free memory
 
+acknowledged = lines.ack_date.notna().mean()
 print(f"lines kept: {len(lines):,} | received: {lines.received_date.notna().mean():.0%} | "
-      f"date changes: {len(changes):,} | acknowledged: {lines.ack_date.notna().mean():.1%}")
-if lines.ack_date.notna().mean() < 0.01:
+      f"date changes: {len(changes):,} | acknowledged: {acknowledged:.1%}")
+if acknowledged < 0.01:
     print("NOTE: this plant hardly records order acknowledgements, so the model ignores them.")
     lines["ack_date"] = lines.aedat
 
@@ -1732,28 +1761,34 @@ print("training the test models ...", flush=True)
 models = tpm.fit_models(train)
 print(f"  done after {time.time() - started:.0f} s; now error calibration and earlier quarters", flush=True)
 widen, _ = tpm.heldout_errors(snaps, test_start, windows=1)
-metrics, coverage, calib, importance = tpm.evaluate(train, test, models, widen)
+metrics, coverage, importance = tpm.evaluate(train, test, models, widen)
 timing = tpm.evaluate_by_timing(train, test, models, widen)
 rolling, earlier = tpm.rolling_po_backtest(snaps, erp_changes, AS_OF, latest=(train, test, models))
 watch_test = tpm.evaluate_watch_list(train, test, models, erp_changes)
 watch_test.insert(0, "test quarter", f"{test_start.date()} to {test_end.date()}")
 watch_test = pd.concat([watch_test, earlier.iloc[1:]], ignore_index=True)       # row 0 = the quarter tested above
+chance_check = tpm.check_chances(models, test)
 print(f"  done after {time.time() - started:.0f} s", flush=True)
 
 print(f"""
 WATCH LIST TEST (the main result). If buyers had received the riskiest x% of this list every week, how many of those
 lines really came late? late = more than {config.LATE_THRESHOLD_DAYS} days after the date SAP showed that day, very late = more than {config.VERY_LATE_DAYS} days.
-The list only holds lines due in {config.WATCH_WINDOW[0]} to {config.WATCH_WINDOW[1]} days that are not shipped in full. "simple rule" = the past of the same supplier,
-without machine learning. still not received = the part of these lines that has not arrived to this day (they count as
-late): if it is high, ask whether these POs are on hold. days of warning = until the date was moved or passed in SAP
-(median of the lines that came late). Tested on a random {keep:.0%} of the PO lines.""")
+The list only holds lines due in {config.WATCH_WINDOW[0]} to {config.WATCH_WINDOW[1]} days that are not shipped in full.
+- simple rule = the past of the same supplier, without machine learning
+- each PO once = a PO that is on the list for several weeks counts only once
+- still not received = lines that have not arrived to this day (they count as late). If this is high, ask whether they are on hold
+- days of warning = until the date was moved or passed in SAP (median of the lines that came late)
+Tested on a random {keep:.0%} of the PO lines.""")
 show(watch_test)
+print("""Are the chances on the watch list right? shown = the average chance the list showed, really = the share that came late.
+All rows of the weekly lists of the latest test quarter. If the two differ, trust the order of the list, not the percentage.""")
+show(chance_check)
 print("Model test by due date. Judge the model on 'not yet due': overdue lines are late for certain.")
 show(timing)
 print(f"All lines, also overdue ones. P10-P90 coverage {coverage:.1%} (target 80%):")
 show(metrics)
 show(rolling)
-show(calib.reset_index().astype({"bucket": str}))
+print("What the model looks at most:")
 show(importance.rename("share").reset_index().rename(columns={"index": "feature"}))
 
 # COMMAND ----------
@@ -2009,9 +2044,23 @@ else:
 
 PLANTS = [PLANTS] if isinstance(PLANTS, str) else list(PLANTS)      # also accept PLANTS = "1000"
 run_meta = dict(as_of_date=str(AS_OF.date()), sap_schema=SRC, plants=",".join(PLANTS) or "all")
+
+
+def save(name, pdf):
+    """Every run is kept; a re-run replaces only its own date + plants."""
+    table, sdf = f"{OUT}.{name}", to_spark(pdf.assign(**run_meta))
+    writer = sdf.write.format("delta").option("mergeSchema", "true")
+    if spark.catalog.tableExists(table):
+        writer = writer.mode("overwrite").option(
+            "replaceWhere", f"as_of_date = '{run_meta['as_of_date']}' AND plants = '{run_meta['plants']}'")
+    writer.saveAsTable(table)
+    print(f"wrote {table} ({len(pdf):,} rows)")
+
+
 outputs = {
     "po_watch_list": watch,
     "po_watch_list_test": watch_test,
+    "po_chance_check": chance_check,
     "po_risk_scores": scored,
     "build_risk": build_risk,
     "expedite_list": expedite,
@@ -2022,15 +2071,8 @@ outputs = {
 }
 if OUT:
     for name, pdf in outputs.items():
-        if pdf is None or pdf.empty:
-            continue
-        table, sdf = f"{OUT}.{name}", to_spark(pdf.assign(**run_meta))
-        writer = sdf.write.format("delta").option("mergeSchema", "true")
-        if spark.catalog.tableExists(table):     # keep history; a re-run replaces only its own date + plants
-            writer = writer.mode("overwrite").option(
-                "replaceWhere", f"as_of_date = '{run_meta['as_of_date']}' AND plants = '{run_meta['plants']}'")
-        writer.saveAsTable(table)
-        print(f"wrote {table} ({len(pdf):,} rows)")
+        if pdf is not None and len(pdf):
+            save(name, pdf)
 else:
     print("output_schema is blank: results not written (set the widget to save Delta tables).")
 
@@ -2048,6 +2090,7 @@ else:
 
 # COMMAND ----------
 
+monitoring = None
 if OUT:
     certain = AS_OF - pd.Timedelta(days=config.LATE_THRESHOLD_DAYS)
     past = to_pd(spark.table(f"{OUT}.po_risk_scores")
@@ -2110,3 +2153,56 @@ try:
     print("MLflow run logged.")
 except Exception as exc:  # MLflow is optional
     print(f"MLflow logging skipped: {exc}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 10. One table to share
+# MAGIC
+# MAGIC All results of this run as plain numbers. **Totals only:** no suppliers, PO numbers, parts, buyers or prices. The download
+# MAGIC button below the table saves it as a CSV file. `po_watch_list` and `po_risk_scores` hold suppliers and PO numbers: they
+# MAGIC stay inside the company.
+
+# COMMAND ----------
+
+
+def as_rows(result, df, names):
+    """A result table as one row per number: which result, which row of it, what was measured, the value."""
+    numbers = df.drop(columns=names).select_dtypes("number")
+    return pd.DataFrame([(result, ", ".join(str(n) for n in name), measure, float(value))
+                         for name, values in zip(df[names].itertuples(index=False), numbers.itertuples(index=False))
+                         for measure, value in zip(numbers.columns, values) if pd.notna(value)],
+                        columns=["result", "row", "measure", "value"])
+
+
+facts = pd.Series({
+    "PO lines loaded": len(erp), "open PO lines": len(scored), "open lines the watch list is made from": len(candidates),
+    "rows on the watch list": len(watch), "share of the PO lines used for training and tests": keep,
+    "training rows": len(train), "test rows": len(test), "share of PO lines with a supplier confirmation": acknowledged,
+    "share of PO lines deleted or blocked 1 to 2 years after they were created": (n_deleted or 0) / max(n_created, 1),
+    "share of deliveries inside the predicted range (target 0.80)": coverage}, name="value").rename_axis("fact").reset_index()
+by_tier = watch.groupby("tier", sort=False).agg(
+    rows=("rank", "size"), suppliers=("supplier", "nunique"), buyer_groups=("buyer_group", "nunique"),
+    chance_late=("chance_late", "mean"), chance_very_late=("chance_very_late", "mean"), days_to_due=("days_to_due", "median"),
+    times_moved_later=("times_moved_later", "mean")).reset_index()
+# Reasons of the riskiest 5% without their numbers and codes, for example "supplier was late in #% of its deliveries"
+reasons = (watch.why[watch.tier.isin(["riskiest 1%", "riskiest 5%"])].astype(str).str.split("; ").explode()
+           .str.replace(r"(material group|supplier country|PO type) .*", r"\1", regex=True)
+           .str.replace(r"[-+$]*\d[\d.,]*", "#", regex=True).loc[lambda r: r != ""].value_counts().head(25))
+to_share = pd.concat([
+    as_rows("run", facts, ["fact"]),
+    as_rows("watch list test", watch_test, ["test quarter", "list"]),
+    as_rows("are the chances right", chance_check, ["alarm", "chance"]),
+    as_rows("test by due date", timing, ["group"]),
+    as_rows("model against simple methods", metrics, ["approach"]),
+    as_rows("earlier quarters", rolling, ["test quarter"]),
+    as_rows("what the model looks at", importance.rename("share").rename_axis("input").reset_index(), ["input"]),
+    as_rows("on time", on_time, ["group"]) if len(on_time) else None,
+    as_rows("watch list today", by_tier, ["tier"]),
+    as_rows("reasons in the riskiest 5%", reasons.rename("rows").rename_axis("reason").reset_index(), ["reason"]),
+    as_rows("earlier runs", monitoring, ["as_of_date"]) if monitoring is not None else None], ignore_index=True)
+to_share.insert(0, "nr", np.arange(1, len(to_share) + 1))
+if OUT:
+    save("po_results_to_share", to_share)
+print("THE TABLE TO SHARE (totals only). Use the download button below the table to save it as a CSV file:")
+show(to_share.assign(as_of_date=run_meta["as_of_date"]))

@@ -36,6 +36,7 @@ dbx/                        Databricks
   sap_ecc_extract.sql       SQL only: the same SAP data as clean views, without the model
   run_this.sql, run_this_2.sql   two short read-only checks: who delivers the parts, and why builds look blocked
   run_this_3.sql, run_this_4.sql two more: who moves the PO dates and when, and why parts for upcoming builds have no PO
+  results/README.md         which result may be shared, and how
 docs/
   PO_Delivery_Risk_Overview.pptx   9-slide overview deck
 ```
@@ -61,7 +62,7 @@ Without a Git folder: paste all of `dbx/sap_ecc_databricks_standalone.py` into o
 |---|---|
 | `sap_schema`, `sap_client` | where the SAP copy is (`prd.rd_ecc`), and the client if there is more than one |
 | `plants` | plants to read; start with one |
-| `output_schema` | your own schema for the results, needed for weekly runs; blank = only show them. The notebook checks at the start that it can write there |
+| `output_schema` | your own `catalog.schema` for the results, needed for weekly runs; blank = only show them. The notebook creates the tables itself and checks at the start that it can write there |
 | `fx_to_usd` | rates such as `EUR:1.08,SGD:0.74`; amounts without a rate are left out |
 | `simulate_builds` | use case 2 (clear-to-build): `no` (default), `auto` (only if the as-of date is today) or `yes` |
 | `max_training_rows` | 500,000 is enough for one plant; lower it if the notebook runs out of memory |
@@ -76,17 +77,26 @@ EORD, AUFK, AFKO, AFPO and RESB. If available, it also reads T024 (names of the 
 |---|---|
 | `po_watch_list` | **for buyers:** lines due in 15 to 90 days and not shipped in full, riskiest first, one row per supplier and part, with the reasons in plain words and how often the date was moved |
 | `po_watch_list_test` | how often such a list was right in the last 4 quarters, compared with a simple rule without ML, and how many of its lines have still not arrived |
+| `po_chance_check` | does "80% chance" on the watch list mean 80%? Shown chance against what really happened |
 | `po_on_time` | how late deliveries really are, every PO line counted once |
 | `po_risk_scores` | every open PO line: chance of > 7 and > 30 days late, delay range (reasons only for the watch list) |
 | `build_risk`, `expedite_list` | use case 2: clear-to-build result per order, blocking parts, value **at cost** |
 | `po_model_metrics`, `po_model_backtest` | test scores, latest quarter and earlier quarters |
 | `po_model_by_timing` | the same test split by due date: judge the model on "not yet due" |
 | `po_model_monitoring` | earlier runs compared with what really happened. With weekly runs, the first lines appear after 2 weeks, the first rows of the watch list after 4 weeks |
+| `po_results_to_share` | **the only table to share:** all test results as totals, without suppliers, PO numbers, parts, buyers or prices |
+
+`po_watch_list`, `po_risk_scores` and the tables of use case 2 hold suppliers, parts, PO numbers or values: keep them inside
+the company. To pass results on, download only `po_results_to_share`, the last table of the notebook (see
+[dbx/results](dbx/results/README.md)).
 
 All models are logged to MLflow. Things to know before trusting the numbers:
 
 - **Late = more than 7 days after the date SAP showed on the day of the forecast.** Buyers move dates by hand. The change
   log says when, not why: if they mostly move them because the part is needed later, the model learns that too. Ask them.
+- **Use the list to decide whom to call, not to promise a date.** Which POs come late can be predicted much better than the
+  exact day (`predicted_arrival_p50`), which can be weeks off. Judge the two separately: `po_watch_list_test` for the list,
+  `po_model_by_timing` for the days.
 - **Past as-of dates work for the PO model only.** SAP overwrites stock (MARD), requirements (RESB) and
   orders, so clear-to-build is skipped for past dates. To backtest it, start keeping daily copies now.
 - **Set `fx_to_usd`** if you buy or value stock in other currencies. Amounts without a rate are left out.
@@ -209,9 +219,14 @@ every week of the test quarter, how many of them really came more than 7 days la
 | riskiest 10% | **94%** | 74% | 43% |
 | riskiest 25% | **92%** | 62% | 43% |
 
-The riskiest 5% in the 4 quarters: 82 to 98% with the model, 58 to 88% with the simple rule. The warning came about 18 to 29 days
+The riskiest 5% in the 4 quarters: 82 to 98% with the model, 58 to 88% with the simple rule. A PO can be on the list for several
+weeks; counted only once, it is 80 to 96% with the model and 59 to 90% with the simple rule. The warning came about 18 to 29 days
 before the date was moved or passed. Very late lines (more than 30 days) are rare in this synthetic data and hard to
 predict there; real data usually has more of them.
+
+**Are the chances right?** In the test quarter, rows shown with a chance of 90 to 100% came late in 95% of the cases, rows with
+80 to 90% in 84% and rows with 60 to 80% in 75%. In the three earlier quarters the top was still about right (87 to 94%), but
+chances of 60 to 90% were about 10 to 30 points too high. So trust the order of the list more than the percentage.
 
 ## Step 4: Clear-to-build simulation (`clear_to_build.py`)
 

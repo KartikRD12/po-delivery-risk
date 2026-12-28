@@ -35,34 +35,40 @@ Target = days the part arrives after the supplier's confirmed date known on that
 The watch list holds the lines where a call can still help: due in 15 to 90 days and not shipped yet, one row per
 supplier and part. The table shows how many of the listed lines really came late (more than 7 days) or very late
 (more than 30 days). "Simple rule" is the same list made without ML, from the past of the same supplier. "Days of
-warning": until the date was moved or passed in the ERP (median of the lines that came late).
+warning": until the date was moved or passed in the ERP (median of the lines that came late). A PO can be on the list for
+several weeks; "each PO once" counts it only once.
 
-| list | rows checked | late: model | late: simple rule | late: all lines | very late: model | very late: simple rule | very late: all lines | days of warning |
-|---|---|---|---|---|---|---|---|---|
-| riskiest 1% | 26 | 0.923 | 0.769 | 0.429 | 0.038 | 0.038 | 0.042 | 20.000 |
-| riskiest 5% | 104 | 0.952 | 0.837 | 0.429 | 0.077 | 0.010 | 0.042 | 18.000 |
-| riskiest 10% | 221 | 0.941 | 0.738 | 0.429 | 0.086 | 0.009 | 0.042 | 18.000 |
-| riskiest 25% | 546 | 0.919 | 0.615 | 0.429 | 0.046 | 0.005 | 0.042 | 17.000 |
+| list | rows checked | different PO lines | suppliers | late: model | late: simple rule | late: all lines | very late: model | very late: simple rule | very late: all lines | late, each PO once: model | late, each PO once: simple rule | late, each PO once: all lines | days of warning |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| riskiest 1% | 26 | 18 | 11 | 0.923 | 0.769 | 0.429 | 0.038 | 0.038 | 0.042 | 0.944 | 0.769 | 0.463 | 20.000 |
+| riskiest 5% | 104 | 56 | 17 | 0.952 | 0.837 | 0.429 | 0.077 | 0.010 | 0.042 | 0.946 | 0.839 | 0.463 | 18.000 |
+| riskiest 10% | 221 | 114 | 24 | 0.941 | 0.738 | 0.429 | 0.086 | 0.009 | 0.042 | 0.930 | 0.755 | 0.463 | 18.000 |
+| riskiest 25% | 546 | 279 | 37 | 0.919 | 0.615 | 0.429 | 0.046 | 0.005 | 0.042 | 0.935 | 0.634 | 0.463 | 17.000 |
 
 The riskiest 5% in earlier quarters:
 
-| test quarter | list | rows checked | late: model | late: simple rule | late: all lines | very late: model | very late: simple rule | very late: all lines | days of warning |
-|---|---|---|---|---|---|---|---|---|---|
-| 2024-12-16 to 2025-03-10 | riskiest 5% | 104 | 0.981 | 0.875 | 0.442 | 0.144 | 0.019 | 0.046 | 18.000 |
-| 2024-09-16 to 2024-12-09 | riskiest 5% | 104 | 0.913 | 0.779 | 0.287 | 0.019 | 0.000 | 0.027 | 29.000 |
-| 2024-06-17 to 2024-09-09 | riskiest 5% | 104 | 0.817 | 0.692 | 0.215 | 0.000 | 0.010 | 0.008 | 24.000 |
-| 2024-03-18 to 2024-06-10 | riskiest 5% | 104 | 0.913 | 0.577 | 0.166 | 0.067 | 0.019 | 0.017 | 23.000 |
+| test quarter | list | rows checked | different PO lines | suppliers | late: model | late: simple rule | late: all lines | very late: model | very late: simple rule | very late: all lines | late, each PO once: model | late, each PO once: simple rule | late, each PO once: all lines | days of warning |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2024-12-16 to 2025-03-10 | riskiest 5% | 104 | 54 | 15 | 0.981 | 0.875 | 0.442 | 0.144 | 0.019 | 0.046 | 0.963 | 0.895 | 0.467 | 18.000 |
+| 2024-09-16 to 2024-12-09 | riskiest 5% | 104 | 59 | 16 | 0.913 | 0.779 | 0.287 | 0.019 | 0.000 | 0.027 | 0.881 | 0.771 | 0.335 | 29.000 |
+| 2024-06-17 to 2024-09-09 | riskiest 5% | 104 | 49 | 12 | 0.817 | 0.692 | 0.215 | 0.000 | 0.010 | 0.008 | 0.796 | 0.753 | 0.230 | 24.000 |
+| 2024-03-18 to 2024-06-10 | riskiest 5% | 104 | 57 | 10 | 0.913 | 0.577 | 0.166 | 0.067 | 0.019 | 0.017 | 0.877 | 0.587 | 0.185 | 23.000 |
 
-### Calibration (does "30% risk" mean 30%?)
+### Are the chances right? (does "80%" on the watch list mean 80%?)
 
-| bucket | lines | predicted | actual |
-|---|---|---|---|
-| (-0.001, 0.1] | 12845 | 0.05 | 0.06 |
-| (0.1, 0.2] | 10664 | 0.15 | 0.21 |
-| (0.2, 0.3] | 7434 | 0.25 | 0.35 |
-| (0.3, 0.5] | 9159 | 0.39 | 0.49 |
-| (0.5, 0.7] | 5203 | 0.59 | 0.71 |
-| (0.7, 1.0] | 9118 | 0.87 | 0.91 |
+All rows of the weekly lists of the test quarter, grouped by the chance the list showed. "really" is the share that came late.
+If it differs from "shown", trust the order of the list more than the percentage.
+
+| alarm | chance | rows | shown | really |
+|---|---|---|---|---|
+| late | 0-20% | 393 | 0.12 | 0.22 |
+| late | 20-40% | 329 | 0.29 | 0.27 |
+| late | 40-60% | 290 | 0.50 | 0.49 |
+| late | 60-80% | 430 | 0.71 | 0.75 |
+| late | 80-90% | 285 | 0.85 | 0.84 |
+| late | 90-100% | 467 | 0.95 | 0.95 |
+| very late | 0-20% | 2192 | 0.01 | 0.04 |
+| very late | 20-40% | 2 | 0.29 | 0.00 |
 
 ### What drives late deliveries (share of model gain)
 

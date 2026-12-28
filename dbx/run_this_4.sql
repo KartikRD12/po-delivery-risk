@@ -1,11 +1,12 @@
--- Why do so many parts for upcoming builds of plant 4070 have no PO? Counts the possible reasons.
+-- Why do so many parts for upcoming builds of one plant have no PO? Counts the possible reasons.
+-- Put your plant number in place of your_plant.
 -- Read only. Paste into the Databricks SQL Editor and run.
 WITH orders AS (                -- open production orders: not deleted, not closed, not fully delivered
   SELECT a.aufnr, min(substr(replace(cast(f.gstrp AS string), '-', ''), 1, 8)) AS start_day
   FROM prd.rd_ecc.aufk a
   JOIN prd.rd_ecc.afko f ON f.aufnr = a.aufnr
   JOIN prd.rd_ecc.afpo i ON i.aufnr = a.aufnr
-  WHERE a.autyp = '10' AND a.werks = '4070'
+  WHERE a.autyp = '10' AND a.werks = 'your_plant'
     AND trim(coalesce(a.loekz, '')) = '' AND trim(coalesce(i.elikz, '')) = '' AND coalesce(i.wemng, 0) < i.psmng
     AND replace(trim(coalesce(cast(a.idat2 AS string), '')), '-', '') IN ('', '00000000')
   GROUP BY a.aufnr
@@ -19,13 +20,13 @@ bought AS (                     -- parts bought before, and the quantity still o
   FROM prd.rd_ecc.ekko k
   JOIN prd.rd_ecc.ekpo p ON p.ebeln = k.ebeln
   JOIN prd.rd_ecc.eket e ON e.ebeln = p.ebeln AND e.ebelp = p.ebelp
-  WHERE k.bstyp = 'F' AND p.werks = '4070' AND e.menge > 0
+  WHERE k.bstyp = 'F' AND p.werks = 'your_plant' AND e.menge > 0
     AND trim(coalesce(k.loekz, '')) = '' AND trim(coalesce(p.loekz, '')) = ''
     AND trim(coalesce(p.retpo, '')) = '' AND trim(coalesce(p.matnr, '')) <> ''
   GROUP BY p.matnr
 ),
 stock AS (
-  SELECT matnr, sum(labst) AS free_stock FROM prd.rd_ecc.mard WHERE werks = '4070' GROUP BY matnr
+  SELECT matnr, sum(labst) AS free_stock FROM prd.rd_ecc.mard WHERE werks = 'your_plant' GROUP BY matnr
 ),
 need AS (                       -- purchased parts still needed, orders that start 53 days ago to 91 days ahead
   SELECT o.aufnr, r.matnr, o.start_day > date_format(date_add(current_date(), 7), 'yyyyMMdd') AS upcoming,
@@ -38,7 +39,7 @@ need AS (                       -- purchased parts still needed, orders that sta
    AND o.start_day BETWEEN date_format(date_sub(current_date(), 52), 'yyyyMMdd') AND date_format(date_add(current_date(), 91), 'yyyyMMdd')
   JOIN prd.rd_ecc.marc m ON m.matnr = r.matnr AND m.werks = r.werks
   LEFT JOIN bought b ON b.matnr = r.matnr
-  WHERE r.werks = '4070' AND trim(coalesce(r.xloek, '')) = '' AND trim(coalesce(r.kzear, '')) = ''
+  WHERE r.werks = 'your_plant' AND trim(coalesce(r.xloek, '')) = '' AND trim(coalesce(r.kzear, '')) = ''
     AND trim(coalesce(r.dumps, '')) = '' AND trim(coalesce(r.schgt, '')) = '' AND trim(coalesce(r.matnr, '')) <> ''
     AND r.bdmng > coalesce(r.enmng, 0) AND (m.beskz = 'F' OR (m.beskz = 'X' AND b.matnr IS NOT NULL))
   GROUP BY o.aufnr, r.matnr, o.start_day
@@ -110,7 +111,7 @@ FROM (
   -- If you get an error about the table EBAN, delete the next 4 lines and run again
   UNION ALL
   SELECT '16   of 07: a purchase requisition exists, but no PO yet', count(r.matnr), count(*) FROM parts p LEFT JOIN
-    (SELECT DISTINCT matnr FROM prd.rd_ecc.eban WHERE werks = '4070' AND trim(coalesce(loekz, '')) = '' AND trim(coalesce(ebakz, '')) = ''
+    (SELECT DISTINCT matnr FROM prd.rd_ecc.eban WHERE werks = 'your_plant' AND trim(coalesce(loekz, '')) = '' AND trim(coalesce(ebakz, '')) = ''
       AND menge > coalesce(bsmng, 0)) r ON r.matnr = p.matnr WHERE p.upcoming AND p.no_po
 )
 WHERE check_name IS NOT NULL

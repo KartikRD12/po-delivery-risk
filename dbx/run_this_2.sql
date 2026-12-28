@@ -1,4 +1,5 @@
--- Why do so many builds of plant 4070 look blocked? Counts orders and parts by situation.
+-- Why do so many builds of one plant look blocked? Counts orders and parts by situation.
+-- Put your plant number in place of your_plant.
 -- Read only. Paste into the Databricks SQL Editor and run.
 WITH orders AS (
   SELECT a.aufnr,
@@ -9,7 +10,7 @@ WITH orders AS (
   FROM prd.rd_ecc.aufk a
   JOIN prd.rd_ecc.afko f ON f.aufnr = a.aufnr
   JOIN prd.rd_ecc.afpo i ON i.aufnr = a.aufnr
-  WHERE a.autyp = '10' AND a.werks = '4070'
+  WHERE a.autyp = '10' AND a.werks = 'your_plant'
     AND trim(coalesce(a.loekz, '')) = '' AND trim(coalesce(i.elikz, '')) = ''
     AND substr(replace(cast(f.gstrp AS string), '-', ''), 1, 8)
         BETWEEN date_format(date_sub(current_date(), 53), 'yyyyMMdd')
@@ -18,7 +19,7 @@ WITH orders AS (
 ),
 stock AS (
   SELECT matnr, sum(labst) AS free_stock, sum(insme + speme) AS inspection_or_blocked
-  FROM prd.rd_ecc.mard WHERE werks = '4070' GROUP BY matnr
+  FROM prd.rd_ecc.mard WHERE werks = 'your_plant' GROUP BY matnr
 ),
 parts AS (
   SELECT r.sobkz, r.rgekz, coalesce(s.free_stock, 0) AS free_stock,
@@ -26,7 +27,7 @@ parts AS (
   FROM prd.rd_ecc.resb r
   JOIN orders o ON o.aufnr = r.aufnr AND o.closed = 0 AND o.delivered = 0
   LEFT JOIN stock s ON s.matnr = r.matnr
-  WHERE r.werks = '4070' AND trim(coalesce(r.xloek, '')) = '' AND trim(coalesce(r.kzear, '')) = ''
+  WHERE r.werks = 'your_plant' AND trim(coalesce(r.xloek, '')) = '' AND trim(coalesce(r.kzear, '')) = ''
     AND trim(coalesce(r.dumps, '')) = '' AND trim(coalesce(r.schgt, '')) = ''      -- no phantom or bulk items
     AND trim(coalesce(r.matnr, '')) <> '' AND r.bdmng > coalesce(r.enmng, 0)
 )

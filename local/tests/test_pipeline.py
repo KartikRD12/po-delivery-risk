@@ -232,3 +232,35 @@ def test_reasons_do_not_repeat_and_skip_the_due_date():
     assert "" not in got and len(got) == len(set(got)) and got.count("no supplier confirmation recorded") == 1
     assert not any(t.startswith("due in 0 days") for t in got) and got[0] == features.reason_text(first[0], 0.0)
     assert len(tpm.top_reasons(Model(), df)[0].split("; ")) == 3 and tpm.top_reasons(Model(), df[:0]) == []
+
+
+def test_watch_list_test_also_counts_every_po_once(monkeypatch):
+    weeks = [D("2025-01-06"), D("2025-01-13"), D("2025-01-20")]
+    test = pd.DataFrame({"po_line_id": ["A", "B", "A", "C", "A", "C"], "supplier_id": ["S1", "S2", "S1", "S3", "S1", "S3"], "part_id": "P1",
+                         "shipped_stage": 0, "days_to_confirmed_due": 30, "snapshot_date": [w for w in weeks for _ in range(2)],
+                         "confirmed_date_asof": D("2025-02-20"), "received_date": D("2025-03-20"),
+                         "is_late": [1, 0, 1, 0, 1, 0], "slip_vs_confirmed": [40, 0, 40, 0, 40, 0]}, index=range(50, 56))
+    scores = pd.DataFrame({"p_late": [.9, .8, .7, .6, .3, .6], "p_very_late": 0.0}, index=test.index)
+    monkeypatch.setattr(tpm, "predict", lambda models, df: scores.loc[df.index])
+    changes = pd.DataFrame({"po_line_id": ["A"], "change_date": [D("2025-01-10")], "push_days": [5]})
+    train = test.assign(is_late=[1, 0, 1, 0, 1, 0])
+    half, full = tpm.evaluate_watch_list(train, test, None, changes, shares=(0.5, 1.0)).to_dict("records")
+    assert half["rows checked"] == 3 and half["different PO lines"] == 2 and half["suppliers"] == 2          # A, A, C
+    assert abs(half["late: model"] - 2 / 3) < 1e-9 and half["late, each PO once: model"] == 0.5
+    assert full["rows checked"] == 6 and full["late: model"] == 0.5 and abs(full["late, each PO once: model"] - 1 / 3) < 1e-9
+    assert abs(full["late, each PO once: all lines"] - 1 / 3) < 1e-9
+
+
+def test_chances_are_compared_with_what_really_happened(monkeypatch):
+    n = 17                                                # rows 0-9: 85% shown, 6 late; rows 10-14: 10% shown, 1 late
+    test = pd.DataFrame({"supplier_id": [f"S{i}" for i in range(15)] + ["S0", "S16"], "part_id": "P1", "shipped_stage": 0,
+                         "days_to_confirmed_due": [30] * 16 + [5], "snapshot_date": D("2025-01-06"),
+                         "slip_vs_confirmed": [40] * 2 + [20] * 4 + [0] * 4 + [20] + [0] * 4 + [90, 90]}, index=range(100, 100 + n))
+    chances = pd.DataFrame({"p_late": [.85] * 10 + [.10] * 5 + [.80, .99], "p_very_late": .05}, index=test.index)
+    monkeypatch.setattr(tpm, "predict", lambda models, df: chances.loc[df.index])
+    got = tpm.check_chances(None, test).set_index(["alarm", "chance"])           # row 15: same part, less risky; row 16: too close
+    assert got.loc[("late", "80-90%"), "rows"] == 10 and abs(got.loc[("late", "80-90%"), "really"] - 0.6) < 1e-9
+    assert got.loc[("late", "0-20%"), "rows"] == 5 and abs(got.loc[("late", "0-20%"), "really"] - 0.2) < 1e-9
+    assert got.loc[("very late", "0-20%"), "rows"] == 15 and abs(got.loc[("very late", "0-20%"), "really"] - 2 / 15) < 1e-9
+    assert len(got) == 3 and abs(got.loc[("late", "80-90%"), "shown"] - 0.85) < 1e-9
+    assert tpm.check_chances(None, test.assign(shipped_stage=2)).empty           # nothing to call about: empty, no error

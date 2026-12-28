@@ -85,7 +85,8 @@ Target = days the part arrives after the supplier's confirmed date known on that
 The watch list holds the lines where a call can still help: due in {WATCH_WINDOW[0]} to {WATCH_WINDOW[1]} days and not shipped yet, one row per
 supplier and part. The table shows how many of the listed lines really came late (more than {LATE_THRESHOLD_DAYS} days) or very late
 (more than {VERY_LATE_DAYS} days). "Simple rule" is the same list made without ML, from the past of the same supplier. "Days of
-warning": until the date was moved or passed in the ERP (median of the lines that came late).
+warning": until the date was moved or passed in the ERP (median of the lines that came late). A PO can be on the list for
+several weeks; "each PO once" counts it only once.
 
 {md_table(watch_test, "{:.3f}")}
 
@@ -93,9 +94,12 @@ The riskiest 5% in earlier quarters:
 
 {md_table(quarters, "{:.3f}")}
 
-### Calibration (does "30% risk" mean 30%?)
+### Are the chances right? (does "80%" on the watch list mean 80%?)
 
-{md_table(m1['calib'], "{:.2f}", index=True)}
+All rows of the weekly lists of the test quarter, grouped by the chance the list showed. "really" is the share that came late.
+If it differs from "shown", trust the order of the list more than the percentage.
+
+{md_table(m1['chances'], "{:.2f}")}
 
 ### What drives late deliveries (share of model gain)
 

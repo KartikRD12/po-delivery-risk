@@ -1,4 +1,5 @@
--- Who moves the delivery dates of purchase orders in plant 4070, and when? Outside suppliers only.
+-- Who moves the delivery dates of purchase orders in one plant, and when? Outside suppliers only.
+-- Put your plant number in place of your_plant.
 -- Read only. Paste into the Databricks SQL Editor and run. It reads SAP's change log, so give it a few minutes.
 -- It counts how many users made the changes, it does not show their names.
 WITH po AS (                    -- PO lines, same filters as the notebook
@@ -10,7 +11,7 @@ WITH po AS (                    -- PO lines, same filters as the notebook
         FROM prd.rd_ecc.ekko k
         JOIN prd.rd_ecc.ekpo p ON p.ebeln = k.ebeln
         JOIN prd.rd_ecc.eket e ON e.ebeln = p.ebeln AND e.ebelp = p.ebelp
-        WHERE k.bstyp = 'F' AND p.werks = '4070' AND e.menge > 0 AND trim(coalesce(k.lifnr, '')) <> ''
+        WHERE k.bstyp = 'F' AND p.werks = 'your_plant' AND e.menge > 0 AND trim(coalesce(k.lifnr, '')) <> ''
           AND trim(coalesce(k.loekz, '')) = '' AND trim(coalesce(p.loekz, '')) = ''
           AND trim(coalesce(p.retpo, '')) = '' AND trim(coalesce(p.matnr, '')) <> '')
   WHERE days[0] >= add_months(current_date(), -36)
