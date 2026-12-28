@@ -37,6 +37,7 @@ dbx/                        Databricks
   run_this.sql, run_this_2.sql   two short read-only checks: who delivers the parts, and why builds look blocked
   run_this_3.sql, run_this_4.sql two more: who moves the PO dates and when, and why parts for upcoming builds have no PO
   read_results.py           one cell that explains the saved results in plain words, for the whole plant
+  check_sap_copy.sql        query for the SQL Editor: how up to date is the SAP copy? An old copy makes POs look late
   compare_train_test.sql    query for the SQL Editor: scores on train, on test and without ML
   results/README.md         which result may be shared, and how
 docs/
