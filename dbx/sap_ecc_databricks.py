@@ -670,6 +670,8 @@ if AS_OF == RUN_DAY and lines.wemng.notna().any():
     same = (lines.menge - lines.open_qty - lines[["wemng", "menge"]].min(axis=1)).abs() <= 0.001 * lines.menge
     print(f"check: the received quantity agrees with SAP's own figure (EKET-WEMNG) for {same.mean():.1%} of the lines")
 closed = lines.elikz.fillna("").str.strip() != ""
+if AS_OF < RUN_DAY:      # replay of a past date: a line that got a receipt after that day was not finished yet on that day
+    closed &= ~lines.item.isin(ekbe.item[(ekbe.budat > AS_OF) & (ekbe.shkzg != "H")])
 last_gr = gr[gr.signed > 0].groupby("item").budat.max()[lambda d: d.index.isin(net.index[net > 0])]
 lines.loc[closed & lines.received_date.isna(), "received_date"] = lookup(lines.item, last_gr)
 unreceived = lines.received_date.isna()
