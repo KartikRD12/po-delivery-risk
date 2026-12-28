@@ -1460,6 +1460,14 @@ print(f"date changes: {found.get(EKET, 0):,} of requested dates (EKET), {found.g
 if (ekes.ebtyp == "LA").any() and not found.get(LIKP, 0):
     print("NOTE: no change log for inbound deliveries. The date of a shipping notice is then its latest value, also "
           "in the past, which makes the test scores look a little too good.")
+# Is the SAP copy up to date? If it stopped weeks ago, every PO due since then would look late by mistake
+last_entry = {name: days[days <= AS_OF].max() for name, days in
+              {"goods receipt": ekbe.budat, "PO": lines.aedat, "date change": cd.udate}.items()}
+copy_age = (AS_OF - last_entry["goods receipt"]).days
+print("newest entries in the SAP copy: " + ", ".join(f"{name} {str(day)[:10]}" for name, day in last_entry.items()))
+if not copy_age <= 7:
+    print("WARNING: the SAP copy has no goods receipt in the last 7 days. If it stopped, every PO due since then looks late. "
+          "Check the replication, or set as_of_date to the day of the newest receipt.")
 
 # COMMAND ----------
 
@@ -2244,7 +2252,8 @@ facts = pd.Series({
     "rows on the watch list": len(watch), "share of the PO lines used for training and tests": keep,
     "training rows": len(train), "test rows": len(test), "share of PO lines with a supplier confirmation": acknowledged,
     "share of PO lines deleted or blocked 1 to 2 years after they were created": (n_deleted or 0) / max(n_created, 1),
-    "share of deliveries inside the predicted range (target 0.80)": coverage}, name="value").rename_axis("fact").reset_index()
+    "share of deliveries inside the predicted range (target 0.80)": coverage,
+    "days between the newest goods receipt in the SAP copy and the as-of date": copy_age}, name="value").rename_axis("fact").reset_index()
 by_tier = watch.groupby("tier", sort=False).agg(
     rows=("rank", "size"), suppliers=("supplier", "nunique"), buyer_groups=("buyer_group", "nunique"),
     chance_late=("chance_late", "mean"), chance_very_late=("chance_very_late", "mean"), days_to_due=("days_to_due", "median"),

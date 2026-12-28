@@ -114,6 +114,8 @@ All models are logged to MLflow. Things to know before trusting the numbers:
   or requested date. More shipping notices than ordered: the newest ones count.
 - **Placeholder dates** (a PO "due" in 2030) cannot distort the supplier averages: one delivery counts as at most 90 days
   early or 365 days late there. Builds that wait for such an open PO look blocked; the notebook prints how many there are.
+- **An old SAP copy makes POs look late.** The notebook prints the newest goods receipt, PO and date change it finds, and warns
+  if the last receipt is more than 7 days old. `check_sap_copy.sql` shows the same without a run.
 - **Deleted PO lines are not in the tests**, because nobody knows when they would have come. The notebook prints how many
   there are. If there are many, some rows of a watch list will be cancelled later instead of coming late;
   `po_model_monitoring` counts them in `cancelled_watch_list`.
