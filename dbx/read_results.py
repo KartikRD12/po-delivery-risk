@@ -1,16 +1,16 @@
 # Explains the saved results in plain words, for the whole plant: all buyers and all outside suppliers together.
-# First run sap_ecc_databricks_standalone.py with OUTPUT_SCHEMA filled in. Then paste this file into a new cell, fill in the
-# same schema in the next line and run it. It takes about a minute, trains nothing and changes nothing.
+# First run sap_ecc_databricks_standalone.py. Then paste this file into a new cell and run it. The schema in line 5 is the same
+# as MY_SCHEMA there. It takes about a minute, trains nothing and changes nothing.
 # Tables 3 and 4 show suppliers and PO numbers: keep them inside the company.
-SCHEMA = "your_catalog.your_schema"
+SCHEMA = "prd.ud_gsco"
 
 try:
     found = spark.catalog.tableExists(f"{SCHEMA}.po_chance_check")
 except Exception:                                                   # no such catalog or schema
     found = False
 if not found:
-    raise ValueError(f"No results found in {SCHEMA}. Fill in the schema in line 5 (the same as OUTPUT_SCHEMA), or run the "
-                     "newest sap_ecc_databricks_standalone.py first.")
+    raise ValueError(f"No results found in {SCHEMA}. Run the newest sap_ecc_databricks_standalone.py first. The schema in line 5 "
+                     "must be the same as MY_SCHEMA there.")
 day, plants = spark.sql(f"SELECT as_of_date, plants FROM {SCHEMA}.po_watch_list_test ORDER BY as_of_date DESC, plants LIMIT 1").first()
 RUN = f"as_of_date = '{day}' AND plants = '{plants}'"
 

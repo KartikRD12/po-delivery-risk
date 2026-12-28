@@ -37,6 +37,7 @@ dbx/                        Databricks
   run_this.sql, run_this_2.sql   two short read-only checks: who delivers the parts, and why builds look blocked
   run_this_3.sql, run_this_4.sql two more: who moves the PO dates and when, and why parts for upcoming builds have no PO
   read_results.py           one cell that explains the saved results in plain words, for the whole plant
+  compare_train_test.sql    query for the SQL Editor: scores on train, on test and without ML
   results/README.md         which result may be shared, and how
 docs/
   PO_Delivery_Risk_Overview.pptx   9-slide overview deck
@@ -55,15 +56,15 @@ python -m pytest tests -q  # a few seconds
 
 1. Add this repo as a Databricks **Git folder** (keep the whole repo: the notebook imports `local/pipeline/`).
 2. Open `dbx/sap_ecc_databricks.py`, attach a cluster (serverless, or single user with Databricks Runtime ML 15.4 LTS or newer).
-3. Set the widgets and **Run all**.
+3. Check `MY_SCHEMA` and `MY_PLANTS` at the top of the settings, then **Run all**.
 
 Without a Git folder: paste all of `dbx/sap_ecc_databricks_standalone.py` into one notebook cell and run it.
 
 | Setting | Meaning |
 |---|---|
 | `sap_schema`, `sap_client` | where the SAP copy is (`prd.rd_ecc`), and the client if there is more than one |
-| `plants` | plants to read; start with one |
-| `output_schema` | your own `catalog.schema` for the results, needed for weekly runs; blank = only show them. The notebook creates the tables itself and checks at the start that it can write there |
+| `plants` | plants to read; blank = `MY_PLANTS` at the top of the settings; `all` = every plant (start with one) |
+| `output_schema` | your own `catalog.schema` for the results; blank = `MY_SCHEMA` at the top of the settings; `none` = only show them. The notebook creates the tables itself and checks at the start that it can write there |
 | `fx_to_usd` | rates such as `EUR:1.08,SGD:0.74`; amounts without a rate are left out |
 | `simulate_builds` | use case 2 (clear-to-build): `no` (default), `auto` (only if the as-of date is today) or `yes` |
 | `max_training_rows` | 500,000 is enough for one plant; lower it if the notebook runs out of memory |
@@ -88,7 +89,7 @@ EORD, AUFK, AFKO, AFPO and RESB. If available, it also reads T024 (names of the 
 | `po_model_monitoring` | earlier runs compared with what really happened. With weekly runs, the first lines appear after 2 weeks, the first rows of the watch list after 4 weeks |
 | `po_results_to_share` | **the only table to share:** all test results as totals, without suppliers, PO numbers, parts, buyers or prices |
 
-**To read the results,** paste `dbx/read_results.py` into a new cell and fill in the same schema. It adds up all buyers and all
+**To read the results,** paste `dbx/read_results.py` into a new cell and run it (line 5 = the same schema). It adds up all buyers and all
 outside suppliers: how good the list is, how many deliveries will probably come late by month, which suppliers they come
 from, and the 50 riskiest POs. It takes about a minute and trains nothing.
 

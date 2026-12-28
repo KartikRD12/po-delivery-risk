@@ -20,8 +20,8 @@
 # MAGIC the buyer groups), T001K, T001, TCURX (currency).
 # MAGIC
 # MAGIC **How to run:** put the whole repo in a Databricks Git folder, open `dbx/sap_ecc_databricks.py`,
-# MAGIC attach serverless compute or a single-user cluster (Runtime ML 15.4 LTS or newer), set the widgets at
-# MAGIC the top, then **Run all**.
+# MAGIC attach serverless compute or a single-user cluster (Runtime ML 15.4 LTS or newer), check `MY_SCHEMA` and
+# MAGIC `MY_PLANTS` below, then **Run all**.
 # MAGIC
 # MAGIC **Past as-of dates:** the PO model can be replayed for any past date, because SAP keeps dated
 # MAGIC history for POs. The clear-to-build part cannot: stock, requirements and production orders only
@@ -49,11 +49,15 @@ if missing:
 
 # COMMAND ----------
 
+# Your settings: change them here. (Leave the fields output_schema and plants in the notebook's panel empty: a value there wins)
+MY_SCHEMA = "prd.ud_gsco"      # the result tables are saved here; "none" = only show the results
+MY_PLANTS = "4070"             # several plants: separate them with commas; "all" = every plant
+
 dbutils.widgets.text("catalog", "", "Unity Catalog catalog (blank = default)")
 dbutils.widgets.text("sap_schema", "prd.rd_ecc", "SAP ECC schema (or catalog.schema)")
-dbutils.widgets.text("output_schema", "", "Write results to schema or catalog.schema (blank = don't write)")
+dbutils.widgets.text("output_schema", "", "Schema or catalog.schema for the result tables (blank = MY_SCHEMA)")
 dbutils.widgets.text("sap_client", "", "SAP client MANDT (blank = no filter)")
-dbutils.widgets.text("plants", "", "Plants WERKS, comma-separated (blank = all)")
+dbutils.widgets.text("plants", "", "Plants WERKS, comma-separated (blank = MY_PLANTS)")
 dbutils.widgets.text("as_of_date", "", "As-of date YYYY-MM-DD (blank = today)")
 dbutils.widgets.text("lookback_years", "3", "Years of PO history to use")
 dbutils.widgets.text("horizon_weeks", "12", "Clear-to-build horizon (weeks)")
@@ -77,9 +81,9 @@ from pyspark.sql import functions as F, types as T
 
 CATALOG = dbutils.widgets.get("catalog").strip()
 SAP_SCHEMA = dbutils.widgets.get("sap_schema").strip() or "prd.rd_ecc"
-OUTPUT_SCHEMA = dbutils.widgets.get("output_schema").strip()
+OUTPUT_SCHEMA = dbutils.widgets.get("output_schema").strip() or MY_SCHEMA
 SAP_CLIENT = dbutils.widgets.get("sap_client").strip()
-PLANTS = [p.strip() for p in dbutils.widgets.get("plants").split(",") if p.strip()]
+PLANTS = [p.strip() for p in (dbutils.widgets.get("plants").strip() or MY_PLANTS).split(",") if p.strip()]
 LOOKBACK_YEARS = int(dbutils.widgets.get("lookback_years") or 3)
 HORIZON_WEEKS = int(dbutils.widgets.get("horizon_weeks") or 12)
 N_SIMS = int(dbutils.widgets.get("n_sims") or 2000)
@@ -100,14 +104,15 @@ MAX_ROWS = int(dbutils.widgets.get("max_training_rows") or 500_000)
 MAX_PO_LINES = 3_000_000                      # stop with a clear message instead of running out of memory
 DEAD_PO_DAYS = int(dbutils.widgets.get("dead_po_days") or 180)
 HIST_START = AS_OF - pd.DateOffset(years=LOOKBACK_YEARS)
-
+OUTPUT_SCHEMA = "" if OUTPUT_SCHEMA.lower() == "none" else OUTPUT_SCHEMA
+PLANTS = [] if [p.lower() for p in PLANTS] == ["all"] else PLANTS
 
 
 def full_name(schema):     # "schema" -> "catalog.schema" when a catalog is set
     return f"{CATALOG}.{schema}" if CATALOG and schema and "." not in schema else schema
 
 
-# The notebook creates these tables in output_schema. po_watch_list, po_risk_scores and the last two hold suppliers, parts, PO
+# The notebook creates these tables in MY_SCHEMA. po_watch_list, po_risk_scores and the last two hold suppliers, parts, PO
 # numbers or values: keep them inside the company. To pass results on, use po_results_to_share (totals only).
 RESULT_TABLES = ["po_watch_list", "po_risk_scores", "po_watch_list_test", "po_train_vs_test", "po_chance_check", "po_on_time",
                  "po_model_metrics", "po_model_backtest", "po_model_by_timing", "po_model_monitoring", "po_results_to_share",
@@ -115,21 +120,21 @@ RESULT_TABLES = ["po_watch_list", "po_risk_scores", "po_watch_list_test", "po_tr
 SRC, OUT = full_name(SAP_SCHEMA), full_name(OUTPUT_SCHEMA)
 if OUT:      # find out now, not after half an hour, whether the results can be saved
     if OUT.split(".")[-1].lower() == SRC.split(".")[-1].lower():
-        raise ValueError("output_schema must be a schema of your own, never the SAP schema.")
+        raise ValueError("MY_SCHEMA must be a schema of your own, never the SAP schema.")
     try:
         spark.range(1).write.format("delta").mode("overwrite").saveAsTable(f"{OUT}.po_risk_write_test")
         spark.sql(f"DROP TABLE {OUT}.po_risk_write_test")
     except Exception as exc:
         raise RuntimeError(f"Cannot save results in {OUT}: check that this schema exists and that you may create "
-                           "tables there, or leave output_schema blank to only show the results.") from exc
+                           "tables there, or set MY_SCHEMA to \"none\" to only show the results.") from exc
     others = [t for t in RESULT_TABLES if spark.catalog.tableExists(f"{OUT}.{t}")
               and not {"as_of_date", "plants"} <= {c.lower() for c in spark.table(f"{OUT}.{t}").columns}]
     if others:
         raise ValueError(f"{OUT} already has a table named {', '.join(others)} that is not from this notebook. "
-                         "Choose another output_schema, so that nothing is overwritten.")
+                         "Choose another schema in MY_SCHEMA, so that nothing is overwritten.")
     print(f"Results will be saved in {OUT} as {', '.join(RESULT_TABLES[:-2])}")
 else:
-    print("output_schema is blank: results will only be shown, NOT saved. To save them, stop and fill it in first.")
+    print("Results will only be shown, NOT saved. To save them, stop and fill in MY_SCHEMA first.")
 
 # <pipeline-code>
 # Reuse the repo's pipeline code: this notebook is in dbx/, the code is in local/pipeline/
@@ -1139,7 +1144,7 @@ if OUT:
         if pdf is not None and len(pdf):
             save(name, pdf)
 else:
-    print("output_schema is blank: results not written (set the widget to save Delta tables).")
+    print("Results not saved: MY_SCHEMA is \"none\" or empty.")
 
 # COMMAND ----------
 
