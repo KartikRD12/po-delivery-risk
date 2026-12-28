@@ -9,7 +9,7 @@ MODULES = ["config", "features", "train_po_model", "clear_to_build"]     # in im
 
 nb = (HERE / "sap_ecc_databricks.py").read_text()
 start, end = nb.index("# <pipeline-code>"), nb.index("# </pipeline-code>")
-parts = ["# Pipeline code, generated from local/pipeline by dbx/build_standalone.py: edit it there, not here",
+parts = ["# The code of the model: nothing to fill in here, your settings are above. (Generated from local/pipeline: edit it there.)",
          "import types", "", "PIPELINE = {}"]
 for name in MODULES:
     code = (HERE.parent / "local" / "pipeline" / f"{name}.py").read_text()

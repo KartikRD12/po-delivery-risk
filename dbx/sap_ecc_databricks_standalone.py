@@ -131,26 +131,26 @@ if OUT:      # find out now, not after half an hour, whether the results can be 
 else:
     print("output_schema is blank: results will only be shown, NOT saved. To save them, stop and fill it in first.")
 
-# Pipeline code, generated from local/pipeline by dbx/build_standalone.py: edit it there, not here
+# The code of the model: nothing to fill in here, your settings are above. (Generated from local/pipeline: edit it there.)
 import types
 
 PIPELINE = {}
-PIPELINE['config'] = r'''"""Shared settings for the demo. Change these to resize the synthetic world."""
+PIPELINE['config'] = r'''"""Fixed settings, shared by the local demo and the Databricks notebook. On Databricks there is nothing to fill in here."""
 from pathlib import Path
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data"          # generated CSVs (gitignored, reproducible from SEED)
-OUT_DIR = ROOT / "outputs"        # reports committed to the repo
+DATA_DIR = ROOT / "data"          # local demo only: generated CSVs (gitignored, reproducible from SEED)
+OUT_DIR = ROOT / "outputs"        # local demo only: reports committed to the repo
 
 SEED = 42
 
-# Simulated calendar
+# Calendar of the local demo. NOT used on Databricks: the notebook counts back from today (or as_of_date)
 START = pd.Timestamp("2023-01-02")     # first build week
 END = pd.Timestamp("2025-12-29")       # last build week (schedule is known in advance)
 TODAY = pd.Timestamp("2025-07-07")     # "now": the ERP only knows what happened before this
 
-# Model validation split (time-based, never random)
+# Test quarter of the local demo (time-based, never random). NOT used on Databricks: there it follows from today
 TEST_START = pd.Timestamp("2025-01-06")     # training uses only what was known on this day
 TEST_END = pd.Timestamp("2025-03-31")       # test labels must be known by TODAY
 
