@@ -2103,8 +2103,12 @@ run_meta = dict(as_of_date=str(AS_OF.date()), sap_schema=SRC, plants=",".join(PL
 def save(name, pdf):
     """Every run is kept; a re-run replaces only its own date + plants."""
     table, sdf = f"{OUT}.{name}", to_spark(pdf.assign(**run_meta))
+    exists = spark.catalog.tableExists(table)
+    if exists:      # same column types as in the earlier runs: a column that was empty or whole numbers then must not stop this run
+        kinds = {f.name.lower(): f.dataType.simpleString() for f in spark.table(table).schema}
+        sdf = sdf.selectExpr(*[f"try_cast(`{c}` AS {kinds[c]}) AS `{c}`" if c in kinds else f"`{c}`" for c in sdf.columns])
     writer = sdf.write.format("delta").option("mergeSchema", "true")
-    if spark.catalog.tableExists(table):
+    if exists:
         writer = writer.mode("overwrite").option(
             "replaceWhere", f"as_of_date = '{run_meta['as_of_date']}' AND plants = '{run_meta['plants']}'")
     writer.saveAsTable(table)
